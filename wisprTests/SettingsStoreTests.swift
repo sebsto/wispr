@@ -582,4 +582,29 @@ struct SettingsStoreExportTests {
         #expect(store.exportConfig(for: .obsidian) == TranscriptExportConfig())
         #expect(SettingsStore(defaults: defaults).exportConfig(for: .obsidian).enabled == false)
     }
+
+    @Test("Stored settings from an older version still load when a field is missing")
+    func testDecodesWithMissingKeys() throws {
+        let json = #"{"enabled":true,"subfolder":"Notes"}"#.data(using: .utf8)!
+        let config = try JSONDecoder().decode(TranscriptExportConfig.self, from: json)
+
+        #expect(config.enabled)
+        #expect(config.subfolder == "Notes")
+        #expect(config.folderBookmark == nil)
+        #expect(config.includeFrontmatter == true)
+        #expect(config.folderUnavailable == false)
+    }
+
+    @Test("Stored settings round-trip through JSON")
+    func testConfigRoundTrip() throws {
+        var config = TranscriptExportConfig()
+        config.enabled = true
+        config.folderBookmark = Data([9, 8])
+        config.subfolder = "T"
+        config.includeFrontmatter = false
+        config.folderUnavailable = true
+        let data = try JSONEncoder().encode(config)
+
+        #expect(try JSONDecoder().decode(TranscriptExportConfig.self, from: data) == config)
+    }
 }
