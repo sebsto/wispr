@@ -121,4 +121,31 @@ struct TranscriptExportWiringTests {
 
         #expect(fixture.exports.count == 0)
     }
+
+    @Test("Quitting right after stop waits for the export still being written")
+    func testTerminationWaitsForPendingExport() async {
+        let settings = SettingsStore(
+            defaults: UserDefaults(suiteName: "test.wispr.wiring.\(UUID().uuidString)")!)
+        settings.updateExportConfig(for: .obsidian) {
+            $0.enabled = true
+            $0.folderBookmark = Data([1])
+        }
+        let exports = CountingExport()
+        let coordinator = TranscriptExportCoordinator(
+            settings: settings,
+            detector: FakeAppInstallDetector(installed: ["md.obsidian"]),
+            notifier: SilentNotifier(),
+            export: { _, _ in
+                Thread.sleep(forTimeInterval: 0.3)
+                exports.record()
+                return .init(url: URL(fileURLWithPath: "/tmp/x.md"), refreshedBookmark: nil)
+            })
+
+        let running = Task { await coordinator.exportIfConfigured(MeetingTranscript()) }
+        await Task.yield()
+        coordinator.waitForPendingExports()
+
+        #expect(exports.count == 1)
+        await running.value
+    }
 }

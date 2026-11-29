@@ -268,6 +268,11 @@ final class MeetingStateManager {
     /// Saving is silent by design: no prompt, no UI. Empty transcripts are
     /// skipped by `TranscriptStore.save`.
     func finalizeForTermination() {
+        // A meeting that was just stopped may still be writing its export. Wait for
+        // it before anything else, because the state check below returns early
+        // once the manager is idle.
+        exportCoordinator.waitForPendingExports()
+
         // `isStopping` means stopMeeting() is mid-flight and will save itself; it
         // has not yet flipped `meetingState`, so the state check alone would let
         // both write a file.

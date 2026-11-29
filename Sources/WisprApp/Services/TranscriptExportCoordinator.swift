@@ -76,6 +76,9 @@ final class TranscriptExportCoordinator {
         self.export = export
     }
 
+    /// Tracks exports running off the main actor, so app termination can wait for them.
+    private let inFlight = DispatchGroup()
+
     /// A destination that is installed, switched on, and has a folder.
     private struct Job {
         let destination: TranscriptExportDestination
@@ -100,10 +103,29 @@ final class TranscriptExportCoordinator {
         for job in readyJobs() {
             let export = self.export
             let config = job.config
-            let outcome = await Task.detached {
-                Result { try export(transcript, config) }
+            // Entered before the first suspension, so a quit right after the meeting
+            // stops always sees this export as pending.
+            inFlight.enter()
+            let group = inFlight
+            let outcome = await Task.detached { () -> Result<TranscriptExporter.Result, any Error> in
+                defer { group.leave() }
+                return Result { try export(transcript, config) }
             }.value
             apply(outcome, to: job.destination)
+        }
+    }
+
+    /// Blocks until exports started by `exportIfConfigured(_:)` have written their
+    /// files, or `timeout` passes. For app termination only.
+    ///
+    /// Only the file writes are awaited. Their results (refreshed bookmark, failure
+    /// notice) are applied on the main actor, which this call keeps busy, so they
+    /// are dropped when the app quits.
+    func waitForPendingExports(timeout: TimeInterval = 5) {
+        if inFlight.wait(timeout: .now() + timeout) == .timedOut {
+            Log.stateManager.error(
+                "TranscriptExportCoordinator — quit while an export was still running; it may be incomplete"
+            )
         }
     }
 
