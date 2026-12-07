@@ -3,12 +3,13 @@
 //  wispr
 //
 //  Unit tests for the capture conversion path and the configuration-change
-//  restart cap (issue #133). Pure logic only: no audio hardware needed.
+//  recovery (issue #133). Pure logic only: no audio hardware needed.
 //
 
 import Testing
 import Foundation
 import AVFoundation
+import WisprCore
 @testable import WisprApp
 
 // MARK: - Helpers
@@ -76,6 +77,31 @@ struct CaptureBufferConverterTests {
         #expect(largestBackwardJump(output) < 0.001)
     }
 
+    @Test("Multi-channel audio is mixed down, so a voice on a later channel is kept",
+          arguments: [(channels: 2, voice: 1), (channels: 4, voice: 2)])
+    func mixesDownMultiChannelAudio(channels: Int, voice: Int) throws {
+        // The same format the dedicated input unit uses for a multi-channel device.
+        let format = try #require(InputDeviceCapture.clientFormat(sampleRate: 48000, channelCount: UInt32(channels)))
+        let converter = CaptureBufferConverter(targetFormat: asrFormat)
+        var output: [Float] = []
+        for _ in 0..<10 {
+            // A 400Hz tone on one channel only; the others are silent.
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800)!
+            buffer.frameLength = 4800
+            let data = buffer.floatChannelData!
+            for channel in 0..<channels {
+                for i in 0..<4800 {
+                    data[channel][i] = channel == voice ? 0.5 * sin(2 * .pi * 400 * Float(i) / 48000) : 0
+                }
+            }
+            output.append(contentsOf: converter.convert(buffer) ?? [])
+        }
+
+        let peak = output.map(abs).max() ?? 0
+        #expect(output.count > 15_500)
+        #expect(peak > 0.05, "Channel \(voice + 1) of \(channels) should reach the output, peak was \(peak)")
+    }
+
     @Test("An empty buffer produces no samples")
     func emptyBufferReturnsNil() {
         let converter = CaptureBufferConverter(targetFormat: asrFormat)
@@ -85,32 +111,61 @@ struct CaptureBufferConverterTests {
     }
 }
 
-// MARK: - Configuration-change restart cap
+// MARK: - Configuration-change recovery
 
-@Suite("Configuration change restart cap")
-struct RestartBudgetTests {
+/// Records what ConfigurationChangeRecovery asked for.
+private actor RecoveryLog {
+    var restarts = 0
+    var failures: [String] = []
+    func restarted() { restarts += 1 }
+    func failed(_ message: String) { failures.append(message) }
+}
 
-    @Test("Capture is restarted at most 3 times per session")
-    func allowsThreeRestarts() {
+private func makeRecovery(log: RecoveryLog, restartError: (any Error)? = nil) -> ConfigurationChangeRecovery {
+    ConfigurationChangeRecovery(
+        limit: AudioEngine.maxConfigurationChangeRestarts,
+        restart: {
+            await log.restarted()
+            if let restartError { throw restartError }
+        },
+        reportFailure: { await log.failed($0) }
+    )
+}
+
+@Suite("Configuration change recovery")
+struct ConfigurationChangeRecoveryTests {
+
+    @Test("Capture restarts 3 times per session, and the 4th change reports a failure")
+    func givesUpAfterThreeRestarts() async {
+        let log = RecoveryLog()
+        let recovery = makeRecovery(log: log)
+
+        for _ in 1...4 { await recovery.handle() }
+
         #expect(AudioEngine.maxConfigurationChangeRestarts == 3)
-        var budget = RestartBudget(limit: AudioEngine.maxConfigurationChangeRestarts)
-
-        let allowed = (1...4).map { _ in budget.consume() }
-
-        #expect(allowed == [true, true, true, false], "A fourth configuration change should end the session")
-        #expect(budget.used == 3)
+        #expect(await log.restarts == 3)
+        #expect(await log.failures.count == 1)
     }
 
-    @Test("A new session gets a fresh restart budget")
-    func resetRestoresBudget() {
-        var budget = RestartBudget(limit: AudioEngine.maxConfigurationChangeRestarts)
-        while budget.consume() {}
+    @Test("A restart that fails reports a failure")
+    func reportsFailedRestart() async {
+        let log = RecoveryLog()
+        let recovery = makeRecovery(log: log, restartError: WisprError.audioRecordingFailed("device gone"))
 
-        budget.reset()
+        await recovery.handle()
 
-        let allowedAfterReset = budget.consume()
+        #expect(await log.restarts == 1)
+        #expect(await log.failures.count == 1)
+    }
 
-        #expect(allowedAfterReset)
-        #expect(budget.used == 1)
+    @Test("A restart cancelled because recording stopped reports nothing")
+    func ignoresCancelledRestart() async {
+        let log = RecoveryLog()
+        let recovery = makeRecovery(log: log, restartError: CancellationError())
+
+        await recovery.handle()
+
+        #expect(await log.restarts == 1)
+        #expect(await log.failures.isEmpty)
     }
 }

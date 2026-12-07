@@ -39,7 +39,7 @@ actor AudioEngine {
     private var configChangeTask: Task<Void, Never>?
     /// Restarts allowed per capture session after the engine stops on a configuration change.
     nonisolated static let maxConfigurationChangeRestarts = 3
-    private var configurationChangeRestarts = RestartBudget(limit: AudioEngine.maxConfigurationChangeRestarts)
+    private var configurationChangeRecovery: ConfigurationChangeRecovery?
     private var onCaptureFailure: (@Sendable (WisprError) async -> Void)?
 
     /// WhisperKit and Parakeet require 16kHz mono Float32 audio.
@@ -126,7 +126,12 @@ actor AudioEngine {
 
         let audioEngine = AVAudioEngine()
         self.engine = audioEngine
-        configurationChangeRestarts.reset()
+        let engineID = ObjectIdentifier(audioEngine)
+        configurationChangeRecovery = ConfigurationChangeRecovery(
+            limit: Self.maxConfigurationChangeRestarts,
+            restart: { [weak self] in try await self?.restartAfterConfigurationChange(engineID: engineID) },
+            reportFailure: { [weak self] in await self?.reportCaptureFailure($0, engineID: engineID) }
+        )
 
         do {
             try await configureAndStart(audioEngine)
@@ -144,7 +149,6 @@ actor AudioEngine {
         // Bluetooth headsets switch A2DP -> HFP when the mic opens. AVAudioEngine then
         // stops and posts AVAudioEngineConfigurationChange, so restart capture.
         // MeetingAudioEngine posts its own notifications; ignore those.
-        let engineID = ObjectIdentifier(audioEngine)
         configChangeTask?.cancel()
         configChangeTask = Task { [weak self] in
             for await notification in NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange) {
@@ -246,7 +250,7 @@ actor AudioEngine {
         }
         try capture.start()
         deviceCapture = capture
-        Log.audioEngine.debug("startCapture — device: \(deviceID) via dedicated input unit at \(capture.sampleRate)Hz")
+        Log.audioEngine.debug("startCapture — device: \(deviceID) via dedicated input unit at \(capture.sampleRate)Hz, \(capture.channelCount)ch")
     }
 
     /// Restarts capture after AVAudioEngine stopped itself because the IO unit's
@@ -254,28 +258,22 @@ actor AudioEngine {
     private func handleConfigurationChange() async {
         // Only restart if capture is active and the change actually stopped the engine.
         guard isCapturing, let audioEngine = engine, !audioEngine.isRunning else { return }
-
-        guard configurationChangeRestarts.consume() else {
-            Log.audioEngine.error("Engine configuration changed again after \(self.configurationChangeRestarts.used) restarts, giving up")
-            await reportCaptureFailure("The microphone keeps changing configuration. Please try again.")
-            return
-        }
-        Log.audioEngine.warning("Engine configuration changed during capture, restarting (attempt \(self.configurationChangeRestarts.used))")
-
-        audioEngine.inputNode.removeTap(onBus: 0)
-        do {
-            try await configureAndStart(audioEngine)
-        } catch is CancellationError {
-            // Capture was stopped while restarting; nothing to report.
-        } catch {
-            Log.audioEngine.error("Restart after configuration change failed: \(error.localizedDescription)")
-            await reportCaptureFailure("Recording stopped after the microphone changed: \(error.localizedDescription)")
-        }
+        await configurationChangeRecovery?.handle()
     }
 
-    /// Notifies the owner that the active capture cannot continue.
-    private func reportCaptureFailure(_ message: String) async {
-        guard isCapturing else { return }
+    private func restartAfterConfigurationChange(engineID: ObjectIdentifier) async throws {
+        // The session may have ended, or a new one started, since the change was posted.
+        guard isCapturing, let audioEngine = engine, ObjectIdentifier(audioEngine) == engineID else {
+            throw CancellationError()
+        }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        try await configureAndStart(audioEngine)
+    }
+
+    /// Notifies the owner that the capture on `engineID` cannot continue, unless that
+    /// session has already ended or been replaced.
+    private func reportCaptureFailure(_ message: String, engineID: ObjectIdentifier) async {
+        guard isCapturing, let engine, ObjectIdentifier(engine) == engineID else { return }
         await onCaptureFailure?(.audioRecordingFailed(message))
     }
 
@@ -394,6 +392,7 @@ actor AudioEngine {
             engine.inputNode.removeTap(onBus: 0)
         }
         self.engine = nil
+        configurationChangeRecovery = nil
         audioBuffer.removeAll()
     }
 
@@ -459,27 +458,42 @@ actor AudioEngine {
     }
 }
 
-// MARK: - Restart Budget
+// MARK: - Configuration Change Recovery
 
-/// Caps how many times capture is restarted after configuration changes within one
-/// session, so a device that keeps reconfiguring ends the session instead of looping.
-nonisolated struct RestartBudget: Sendable {
-    let limit: Int
-    private(set) var used = 0
+/// Restarts capture after the engine stops on a configuration change, at most `limit`
+/// times per session, so a device that keeps reconfiguring ends the session instead of looping.
+actor ConfigurationChangeRecovery {
+    typealias Restart = @Sendable () async throws -> Void
+    typealias ReportFailure = @Sendable (String) async -> Void
 
-    init(limit: Int) {
+    private let limit: Int
+    private let restart: Restart
+    private let reportFailure: ReportFailure
+    private var used = 0
+
+    init(limit: Int, restart: @escaping Restart, reportFailure: @escaping ReportFailure) {
         self.limit = limit
+        self.restart = restart
+        self.reportFailure = reportFailure
     }
 
-    /// Records a restart and returns `true` if one was still allowed.
-    mutating func consume() -> Bool {
-        guard used < limit else { return false }
+    /// Restarts capture, or reports a failure once the restarts are used up or a restart fails.
+    func handle() async {
+        guard used < limit else {
+            Log.audioEngine.error("Engine configuration changed again after \(self.used) restarts, giving up")
+            await reportFailure("The microphone keeps changing configuration. Please try again.")
+            return
+        }
         used += 1
-        return true
-    }
-
-    mutating func reset() {
-        used = 0
+        Log.audioEngine.warning("Engine configuration changed during capture, restarting (attempt \(self.used))")
+        do {
+            try await restart()
+        } catch is CancellationError {
+            // Capture was stopped while restarting; nothing to report.
+        } catch {
+            Log.audioEngine.error("Restart after configuration change failed: \(error.localizedDescription)")
+            await reportFailure("Recording stopped after the microphone changed: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -493,14 +507,15 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var sampleRateRatio: Double = 0
     private var hasLoggedFirstBuffer = false
+    private var monoBuffer: AVAudioPCMBuffer?
 
     init(targetFormat: AVAudioFormat) {
         self.targetFormat = targetFormat
     }
 
     /// Returns the converted samples, or `nil` if the buffer could not be converted.
-    func convert(_ buffer: AVAudioPCMBuffer) -> [Float]? {
-        guard buffer.frameLength > 0 else { return nil }
+    func convert(_ hardwareBuffer: AVAudioPCMBuffer) -> [Float]? {
+        guard hardwareBuffer.frameLength > 0, let buffer = mixedToMono(hardwareBuffer) else { return nil }
 
         if converter == nil {
             let bufferFormat = buffer.format
@@ -508,7 +523,7 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
                   let newConverter = AVAudioConverter(from: bufferFormat, to: targetFormat) else { return nil }
             converter = newConverter
             sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
-            Log.audioEngine.debug("Capture started — hwFormat: \(bufferFormat.sampleRate)Hz \(bufferFormat.channelCount)ch, converter created")
+            Log.audioEngine.debug("Capture started — hwFormat: \(hardwareBuffer.format.sampleRate)Hz \(hardwareBuffer.format.channelCount)ch, converter created")
         }
         guard let converter else { return nil }
 
@@ -542,11 +557,36 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
         }
         return Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
     }
+
+    /// Averages all channels into a reused mono buffer. AVAudioConverter's `downmix`
+    /// outputs silence for discrete (more than 2 channel) layouts, so mix here instead.
+    private func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let channelCount = Int(buffer.format.channelCount)
+        guard channelCount > 1 else { return buffer }
+        guard let input = buffer.floatChannelData, !buffer.format.isInterleaved else { return nil }
+
+        let frames = buffer.frameLength
+        if monoBuffer == nil || monoBuffer!.frameCapacity < frames || monoBuffer!.format.sampleRate != buffer.format.sampleRate {
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                             channels: 1, interleaved: false) else { return nil }
+            monoBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frames, 4096))
+        }
+        guard let mono = monoBuffer, let output = mono.floatChannelData?[0] else { return nil }
+
+        let scale = 1 / Float(channelCount)
+        for frame in 0..<Int(frames) {
+            var sum: Float = 0
+            for channel in 0..<channelCount { sum += input[channel][frame] }
+            output[frame] = sum * scale
+        }
+        mono.frameLength = frames
+        return mono
+    }
 }
 
 // MARK: - Dedicated Input Unit
 
-/// Captures mono Float32 audio from one device with an input-only AUHAL (Apple TN2091).
+/// Captures Float32 audio, all channels, from one device with an input-only AUHAL (Apple TN2091).
 /// Output is disabled and the device is bound with `kAudioOutputUnitProperty_CurrentDevice`,
 /// so the system default devices are never opened or switched to HFP.
 ///
@@ -555,6 +595,7 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
     typealias BufferHandler = @Sendable (AVAudioPCMBuffer) -> Void
 
     let sampleRate: Double
+    let channelCount: UInt32
     private let unit: AudioUnit
     private let renderBuffer: AVAudioPCMBuffer
     private let handler: BufferHandler
@@ -591,16 +632,16 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
             try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                                 &device, UInt32(MemoryLayout<AudioDeviceID>.size)), "Selecting device \(deviceID)")
 
-            // The device-side format (input scope of element 1) gives the hardware rate.
-            // AUHAL does not resample input, so the client format keeps that rate; asking
-            // for one channel takes the device's first channel.
+            // The device-side format (input scope of element 1) gives the hardware rate and
+            // channel count. AUHAL does not resample input, so the client format keeps both;
+            // CaptureBufferConverter mixes the channels down to mono.
             var hardwareFormat = AudioStreamBasicDescription()
             var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             try Self.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
                                                 &hardwareFormat, &size), "Reading device format")
             guard hardwareFormat.mSampleRate > 0,
-                  let clientFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: hardwareFormat.mSampleRate,
-                                                   channels: 1, interleaved: false) else {
+                  let clientFormat = Self.clientFormat(sampleRate: hardwareFormat.mSampleRate,
+                                                       channelCount: hardwareFormat.mChannelsPerFrame) else {
                 throw WisprError.audioRecordingFailed("Device \(deviceID) reported an invalid format")
             }
             try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
@@ -619,6 +660,7 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
 
             self.unit = unit
             self.sampleRate = hardwareFormat.mSampleRate
+            self.channelCount = clientFormat.channelCount
             self.renderBuffer = buffer
             self.handler = handler
         } catch {
@@ -686,6 +728,21 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
         guard status == noErr else { return status }
         handler(renderBuffer)
         return noErr
+    }
+
+    /// Non-interleaved Float32 at the device's rate and channel count. Formats with more
+    /// than 2 channels need an explicit layout; discrete channels have no speaker positions.
+    static func clientFormat(sampleRate: Double, channelCount: UInt32) -> AVAudioFormat? {
+        let channels = max(channelCount, 1)
+        guard channels > 2 else {
+            return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                 channels: channels, interleaved: false)
+        }
+        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels) else {
+            return nil
+        }
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                             interleaved: false, channelLayout: layout)
     }
 
     private static func check(_ status: OSStatus, _ step: String) throws {
