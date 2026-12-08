@@ -194,7 +194,7 @@ struct HotkeyMonitorTests {
     func testExtendedKeyCharacters() {
         let mapping = KeyCodeMapping.shared
         #expect(mapping.keyCode(for: Character("\u{F710}")) == 105)
-        #expect(mapping.keyCode(for: Character("\u{F711}")) == 113)
+        #expect(mapping.keyCode(for: Character("\u{F711}")) == 107)
         #expect(mapping.keyCode(for: Character("\u{F728}")) == 117)
     }
 
