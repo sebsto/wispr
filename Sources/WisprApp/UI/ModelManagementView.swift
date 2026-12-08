@@ -216,6 +216,7 @@ struct ModelManagementView: View {
                 }
                 .opacity(isSelected ? 1 : 0)
                 .allowsHitTesting(isSelected)
+                .disabled(!isSelected)
                 .accessibilityHidden(!isSelected)
             }
         }

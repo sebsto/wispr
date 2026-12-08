@@ -213,6 +213,11 @@ struct SettingsView: View {
             // never happens then, so restore the hotkey here.
             if isRecordingHotkey { restoreHotkeyRegistration() }
         }
+        .onChange(of: selectedPane) { _, _ in
+            // The recorder lives in the Shortcut pane. Leaving it removes the
+            // recorder, so end recording here to re-register the hotkey.
+            if isRecordingHotkey { isRecordingHotkey = false }
+        }
         .onChange(of: isRecordingHotkey) { _, recording in
             if recording {
                 hotkeyMonitor.unregister()
