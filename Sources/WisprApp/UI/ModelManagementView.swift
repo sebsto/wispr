@@ -55,6 +55,10 @@ struct ModelManagementView: View {
     /// Model IDs currently showing the download progress view.
     @State private var activeDownloads: Set<String> = []
 
+    /// The download behind each ID in `activeDownloads`. Owned here, not by the
+    /// rows, so a row scrolling offscreen never cancels or restarts a download.
+    @State private var downloadSessions: [String: ModelDownloadSession] = [:]
+
     /// Model pending deletion confirmation.
     @State private var modelToDelete: ModelInfo?
 
@@ -122,6 +126,10 @@ struct ModelManagementView: View {
         .frame(minWidth: 740, idealWidth: 780, minHeight: 480)
         .liquidGlassPanel()
         .navigationTitle("Model Management")
+        .onDisappear {
+            // Closing the window stops every download it started.
+            for session in downloadSessions.values { session.cancel() }
+        }
         .task {
             await refreshModels()
             // Open on the provider of the active model, else the first one.
@@ -203,8 +211,7 @@ struct ModelManagementView: View {
     /// Model list for the selected provider.
     ///
     /// Every provider's list stays in the view tree and only the selected one
-    /// is shown: a model download runs inside its row's `.task`, so removing
-    /// the row by switching provider would cancel the download.
+    /// is shown, so switching provider keeps each list's scroll position.
     private var detailPane: some View {
         ZStack {
             ForEach(providers, id: \.self) { provider in
@@ -228,19 +235,22 @@ struct ModelManagementView: View {
     /// Builds the view for a single model: either the inline download progress or the standard row.
     @ViewBuilder
     private func modelSection(for model: ModelInfo) -> some View {
-        if activeDownloads.contains(model.id) {
+        if activeDownloads.contains(model.id), let session = downloadSessions[model.id] {
             // Self-contained download progress view
             ModelDownloadProgressView(
                 whisperService: whisperService,
                 model: model,
                 autoStart: true,
+                session: session,
                 onComplete: { modelId in
                     settingsStore.activeModelName = modelId
                     activeDownloads.remove(modelId)
+                    downloadSessions.removeValue(forKey: modelId)
                     Task { await refreshModels() }
                 },
                 onCancel: {
                     activeDownloads.remove(model.id)
+                    downloadSessions.removeValue(forKey: model.id)
                     Task { await refreshModels() }
                 }
             )
@@ -255,6 +265,7 @@ struct ModelManagementView: View {
                 isHighlighted: highlightedModelId == model.id,
                 namespace: highlightNamespace,
                 onDownload: {
+                    downloadSessions[model.id] = ModelDownloadSession()
                     activeDownloads.insert(model.id)
                     catalog.updateStatus(model.id, to: .downloading(progress: 0.0))
                 },
