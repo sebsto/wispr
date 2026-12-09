@@ -34,16 +34,29 @@ struct ModelDownloadProgressView: View {
 
     // MARK: - Internal Download State
 
-    @State private var progress: Double = 0
-    @State private var downloadedBytes: Int64 = 0
-    @State private var totalBytes: Int64 = 0
-    @State private var error: String?
-    @State private var isComplete: Bool = false
-    @State private var isDownloading: Bool = false
-    @State private var isLoadingModel: Bool = false
-    @State private var isWarmingUp: Bool = false
-    @State private var lastProgressUpdate: Date = .now
-    @State private var downloadTask: Task<Void, Never>?
+    /// The step of the download lifecycle the view is showing.
+    enum Phase: Equatable {
+        case idle
+        case downloading
+        case loadingModel
+        case warmingUp
+        case failed(String)
+        case complete
+    }
+
+    /// The download and its progress. A parent that must keep the download
+    /// alive while this view is offscreen passes its own session; otherwise
+    /// the view creates one and cancels it when it disappears.
+    @State private var session: ModelDownloadSession
+
+    /// Whether this view created the session and so cancels it on disappear.
+    private let ownsSession: Bool
+
+    private var phase: Phase { session.phase }
+    private var progress: Double { session.progress }
+    private var downloadedBytes: Int64 { session.downloadedBytes }
+    private var totalBytes: Int64 { session.totalBytes }
+    private var lastProgressUpdate: Date { session.lastProgressUpdate }
 
     // MARK: - Init
 
@@ -51,9 +64,12 @@ struct ModelDownloadProgressView: View {
         whisperService: any TranscriptionEngine,
         model: ModelInfo,
         autoStart: Bool = false,
+        session: ModelDownloadSession? = nil,
         onComplete: ((String) -> Void)? = nil,
         onCancel: (() -> Void)?
     ) {
+        _session = State(initialValue: session ?? ModelDownloadSession())
+        ownsSession = session == nil
         self.whisperService = whisperService
         self.model = model
         self.autoStart = autoStart
@@ -63,27 +79,31 @@ struct ModelDownloadProgressView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            if isComplete {
+            switch phase {
+            case .complete:
                 completionView
                     .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .center)))
-            } else if let error {
+            case .failed(let error):
                 errorView(error: error)
-            } else if isWarmingUp {
+            case .warmingUp:
                 warmingUpView
-            } else if isLoadingModel {
+            case .loadingModel:
                 loadingModelView
-            } else if isDownloading {
+            case .downloading:
                 progressView
-            } else {
+            case .idle:
                 idleView
             }
         }
-        .animation(.easeInOut(duration: 0.35), value: isComplete)
+        .animation(.easeInOut(duration: 0.35), value: phase == .complete)
         .accessibilityElement(children: .contain)
         .task {
-            if autoStart && !isDownloading && !isComplete && error == nil {
+            if autoStart && phase == .idle {
                 startDownload()
             }
+        }
+        .onDisappear {
+            if ownsSession { session.cancel() }
         }
     }
 
@@ -219,7 +239,6 @@ struct ModelDownloadProgressView: View {
                 .frame(maxWidth: 400)
 
             Button {
-                self.error = nil
                 startDownload()
             } label: {
                 Label("Retry", systemImage: SFSymbols.retry)
@@ -250,65 +269,13 @@ struct ModelDownloadProgressView: View {
 
     // MARK: - Download Logic
 
+    /// Resets progress and starts a new download attempt.
     private func startDownload() {
-        isDownloading = true
-        isLoadingModel = false
-        isWarmingUp = false
-        progress = 0
-        downloadedBytes = 0
-        totalBytes = 0
-        error = nil
-        isComplete = false
-        lastProgressUpdate = .now
-
-        downloadTask = Task {
-            do {
-                let stream = await whisperService.downloadModel(model)
-                for try await downloadProgress in stream {
-                    try Task.checkCancellation()
-                    switch downloadProgress.phase {
-                    case .downloading:
-                        if downloadProgress.fractionCompleted != progress {
-                            lastProgressUpdate = .now
-                        }
-                        progress = downloadProgress.fractionCompleted
-                        downloadedBytes = downloadProgress.bytesDownloaded
-                        totalBytes = downloadProgress.totalBytes
-                    case .loadingModel:
-                        isDownloading = false
-                        isLoadingModel = true
-                        isWarmingUp = false
-                    case .warmingUp:
-                        isDownloading = false
-                        isLoadingModel = false
-                        isWarmingUp = true
-                    }
-                }
-                isLoadingModel = false
-                isWarmingUp = false
-                isComplete = true
-                isDownloading = false
-                onComplete?(model.id)
-            } catch is CancellationError {
-                // Download was cancelled — UI state already reset by cancelDownload()
-            } catch {
-                self.error = error.localizedDescription
-                isDownloading = false
-                isLoadingModel = false
-                isWarmingUp = false
-            }
-        }
+        session.start(engine: whisperService, model: model, onComplete: onComplete)
     }
 
     private func cancelDownload() {
-        downloadTask?.cancel()
-        downloadTask = nil
-        isDownloading = false
-        isLoadingModel = false
-        isWarmingUp = false
-        progress = 0
-        downloadedBytes = 0
-        totalBytes = 0
+        session.reset()
         onCancel?()
     }
 
@@ -369,15 +336,20 @@ extension ModelDownloadProgressView {
         self.autoStart = false
         self.onComplete = nil
         self.onCancel = nil
-        _progress = State(initialValue: previewProgress)
-        _downloadedBytes = State(initialValue: previewDownloadedBytes)
-        _totalBytes = State(initialValue: previewTotalBytes)
-        _error = State(initialValue: previewError)
-        _isComplete = State(initialValue: previewIsComplete)
-        _isDownloading = State(initialValue: previewIsDownloading)
-        _isLoadingModel = State(initialValue: previewIsLoadingModel)
-        _isWarmingUp = State(initialValue: previewIsWarmingUp)
-        _lastProgressUpdate = State(initialValue: .now)
+        let phase: Phase =
+            if previewIsComplete { .complete }
+            else if let previewError { .failed(previewError) }
+            else if previewIsWarmingUp { .warmingUp }
+            else if previewIsLoadingModel { .loadingModel }
+            else if previewIsDownloading { .downloading }
+            else { .idle }
+        _session = State(initialValue: ModelDownloadSession(
+            phase: phase,
+            progress: previewProgress,
+            downloadedBytes: previewDownloadedBytes,
+            totalBytes: previewTotalBytes
+        ))
+        ownsSession = true
     }
 }
 

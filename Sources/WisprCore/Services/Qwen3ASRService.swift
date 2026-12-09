@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import MLX
 import Qwen3ASR
 import os
 
@@ -25,8 +26,21 @@ private actor Qwen3Runner {
     private let model: Qwen3ASRModel
     private var isUnloaded = false
 
+    /// Caps MLX's pool of freed GPU buffers at 512 MB. Left alone, the pool
+    /// grows until the GPU nears its working-set limit (about 12 GB on a
+    /// 16 GB Mac), because decoding allocates many differently sized buffers.
+    ///
+    /// The limit is process-global, so it is applied once, on first use of
+    /// this runner type, and stays in place for the life of the process.
+    /// Reusable buffers stay pooled below the cap, which keeps short meeting
+    /// slices cheap.
+    private static let applyBufferCacheLimit: Void = {
+        Memory.cacheLimit = 512 * 1024 * 1024
+    }()
+
     init(model: sending Qwen3ASRModel) {
         self.model = model
+        Self.applyBufferCacheLimit
     }
 
     func transcribe(_ samples: [Float], sampleRate: Int, language: String?) throws -> String {
@@ -260,6 +274,11 @@ extension Qwen3ASRService: TranscriptionEngine {
         guard let variant = Self.variant(for: model.id) else {
             continuation.finish(throwing: WisprError.modelDownloadFailed("Unknown model \(model.id)"))
             return stream
+        }
+        // A cancelled download may still be winding down; wait for it so a
+        // restart does not fail as "already downloading".
+        if let existing = downloadTasks[model.id], existing.isCancelled {
+            await existing.value
         }
         guard downloadTasks[model.id] == nil else {
             continuation.finish(throwing: WisprError.modelDownloadFailed("Model \(model.displayName) is already being downloaded"))

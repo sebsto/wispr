@@ -265,6 +265,13 @@ struct TranscriptExportSection: View {
             : "Use a single folder name, without “/”, “:”, or a leading dot."
     }
 
+    /// Same as `displayPath(for:)`, run away from the main actor because resolving a
+    /// bookmark can stall on a network or iCloud folder.
+    @concurrent
+    nonisolated static func resolveDisplayPath(for bookmark: Data) async -> String {
+        displayPath(for: bookmark)
+    }
+
     /// Home-abbreviated path of a bookmarked folder, for display only.
     ///
     /// Resolving without opening the security scope is enough to read the path.
@@ -304,7 +311,7 @@ private struct FolderPathText: View {
             .accessibilityLabel("Export folder: \(path)")
             .task(id: bookmark) {
                 let data = bookmark
-                path = await Task.detached { TranscriptExportSection.displayPath(for: data) }.value
+                path = await TranscriptExportSection.resolveDisplayPath(for: data)
             }
     }
 }

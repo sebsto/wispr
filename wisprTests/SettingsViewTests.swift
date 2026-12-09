@@ -166,7 +166,7 @@ struct SettingsViewHotkeyDisplayTests {
             45: "N", 46: "M", 47: ".", 49: "Space", 36: "Return", 48: "Tab",
             51: "Delete", 53: "Escape", 76: "Enter", 96: "F5", 97: "F6",
             98: "F7", 99: "F3", 100: "F8", 101: "F9", 103: "F11", 105: "F13",
-            109: "F10", 111: "F12", 113: "F14", 115: "Home", 116: "PageUp",
+            107: "F14", 109: "F10", 111: "F12", 115: "Home", 116: "PageUp",
             117: "Forward Delete", 118: "F4", 119: "End", 120: "F2",
             121: "PageDown", 122: "F1", 123: "←", 124: "→", 125: "↓", 126: "↑",
         ]

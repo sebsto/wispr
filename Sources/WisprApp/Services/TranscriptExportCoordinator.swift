@@ -119,13 +119,19 @@ final class TranscriptExportCoordinator {
 
     private func runExports(of transcript: MeetingTranscript) async {
         for job in readyJobs() {
-            let export = self.export
-            let config = job.config
-            let outcome = await Task.detached {
-                Result { try export(transcript, config) }
-            }.value
+            let outcome = await Self.write(transcript, config: job.config, using: export)
             apply(outcome, to: job.destination)
         }
+    }
+
+    /// Runs the file work on the global executor, away from the main actor.
+    @concurrent
+    private nonisolated static func write(
+        _ transcript: MeetingTranscript,
+        config: TranscriptExportConfig,
+        using export: @Sendable (MeetingTranscript, TranscriptExportConfig) throws -> TranscriptExporter.Result
+    ) async -> Result<TranscriptExporter.Result, any Error> {
+        Result { try export(transcript, config) }
     }
 
     /// Same as `exportIfConfigured(_:)`, but finishes before returning.
