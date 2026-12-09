@@ -51,6 +51,8 @@ nonisolated final class CaptureAudioBuffer: @unchecked Sendable {
             if finished {
                 continuation.finish()
             } else {
+                // Replay audio captured before this subscriber attached.
+                if !samples.isEmpty { continuation.yield(samples) }
                 chunks?.finish()
                 chunks = continuation
             }

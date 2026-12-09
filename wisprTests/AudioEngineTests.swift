@@ -52,6 +52,20 @@ struct CaptureBufferRegressionTests {
         #expect(streamed == saved)
         #expect(saved == [0.1, 0.2, 0.3])
     }
+
+    @Test("A stream opened after capture starts receives the leading audio")
+    func lateStreamReplaysLeadingAudio() async {
+        let (_, levels) = AsyncStream.makeStream(of: Float.self)
+        let buffer = CaptureAudioBuffer(levels: levels)
+        buffer.append([0.1, 0.2])
+        let stream = buffer.stream()
+        buffer.append([0.3])
+        let saved = buffer.finish()
+        var streamed: [Float] = []
+        for await chunk in stream { streamed.append(contentsOf: chunk) }
+        #expect(streamed == saved)
+        #expect(saved == [0.1, 0.2, 0.3])
+    }
 }
 
 /// Reads the current system-wide default input device ID via Core Audio.

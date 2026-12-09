@@ -621,6 +621,7 @@ final class StateManager {
         errorDismissTask?.cancel()
         errorDismissTask = nil
         cancelEouMonitoring()
+        recordingStartTask = nil
         appState = .idle
         errorMessage = nil
         audioLevelStream = nil
