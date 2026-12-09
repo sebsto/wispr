@@ -435,15 +435,16 @@ final class StateManager {
         do {
             // Requirement 8.2: Use the user's selected input device.
             // Always set the device (including nil) so a previously-selected
-            // device doesn't persist when the user switches back to "System Default"
-            // or the saved device is no longer available.
-            if let deviceUID = settingsStore.selectedAudioDeviceUID,
-               let deviceID = await audioEngine.deviceIDForUID(deviceUID) {
+            // device doesn't persist when the user switches back to "System Default".
+            // A saved device that is no longer available is an error, not a silent
+            // fallback to the system default.
+            if let deviceUID = settingsStore.selectedAudioDeviceUID {
+                guard let deviceID = await audioEngine.deviceIDForUID(deviceUID) else {
+                    Log.stateManager.error("beginRecording — selected device UID '\(deviceUID)' not found")
+                    throw WisprError.audioRecordingFailed("Selected microphone is unavailable")
+                }
                 try await audioEngine.setInputDevice(deviceID)
             } else {
-                if let uid = settingsStore.selectedAudioDeviceUID {
-                    Log.stateManager.debug("beginRecording — selected device UID '\(uid)' not found, falling back to system default")
-                }
                 try await audioEngine.setInputDevice(nil)
             }
 

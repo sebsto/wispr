@@ -119,8 +119,11 @@ actor AudioEngine {
                 throw CancellationError()
             } catch {
                 guard isCapturing, captureSession == session else { throw error }
-                Log.audioEngine.warning("Selected device \(deviceID) unavailable (\(error.localizedDescription)), falling back to system default")
-                selectedDeviceID = nil
+                // Don't fall back to the system default: with a Bluetooth headset as
+                // default that brings back the A2DP -> HFP switch, unnoticed by the user.
+                Log.audioEngine.error("Selected device \(deviceID) unavailable: \(error.localizedDescription)")
+                teardownCapture()
+                throw WisprError.audioRecordingFailed("Selected microphone is unavailable")
             }
         }
 
