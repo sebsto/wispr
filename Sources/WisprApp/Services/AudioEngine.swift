@@ -10,6 +10,7 @@ import Foundation
 import AVFoundation
 import CoreAudio
 import os
+import Synchronization
 
 /// Actor responsible for audio capture using AVAudioEngine.
 /// Provides real-time audio level streaming and recorded audio data.
@@ -537,17 +538,19 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
 
         // Hand each buffer to the converter once. It may ask for more input than a small
         // buffer holds; supplying the same buffer again duplicates audio.
-        nonisolated(unsafe) let inputBuffer = buffer
-        nonisolated(unsafe) var consumed = false
+        let consumed = Mutex(false)
         var conversionError: NSError?
         let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            if consumed {
+            let alreadyGiven = consumed.withLock { value -> Bool in
+                defer { value = true }
+                return value
+            }
+            if alreadyGiven {
                 outStatus.pointee = .noDataNow
                 return nil
             }
-            consumed = true
             outStatus.pointee = .haveData
-            return inputBuffer
+            return buffer
         }
 
         guard status != .error,
