@@ -30,6 +30,9 @@ actor AudioEngine {
     private var engine: AVAudioEngine?
     /// Active when capturing from an explicitly selected device (bypasses AVAudioEngine).
     private var deviceCapture: InputDeviceCapture?
+    /// Watches the selected device while `deviceCapture` runs. The input unit just stops
+    /// delivering buffers when its device goes away, and posts no engine notification.
+    private var deviceAliveListener: (deviceID: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
     /// Incremented per capture session so suspended work can detect it was superseded.
     private var captureSession = 0
     private var audioBuffer: [Float] = []
@@ -254,8 +257,51 @@ actor AudioEngine {
         }
         try capture.start()
         deviceCapture = capture
+        watchSelectedDevice(deviceID, session: session)
         Log.audioEngine.debug("startCapture — device: \(deviceID) via dedicated input unit at \(capture.sampleRate)Hz, \(capture.channelCount)ch")
     }
+
+    /// Reports a failure if the selected device disappears mid-recording, so the app
+    /// doesn't stay in `.recording` with no audio arriving.
+    private func watchSelectedDevice(_ deviceID: AudioDeviceID, session: Int) {
+        var address = Self.deviceIsAliveAddress
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            Task { await self.selectedDeviceAliveChanged(deviceID, session: session) }
+        }
+        // No dispatch queue: CoreAudio calls the block on a HAL thread, which hops to the actor.
+        let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, nil, block)
+        if status == noErr {
+            deviceAliveListener = (deviceID, block)
+        } else {
+            Log.audioEngine.error("Could not watch device \(deviceID) for disconnection (OSStatus \(status))")
+        }
+    }
+
+    private func selectedDeviceAliveChanged(_ deviceID: AudioDeviceID, session: Int) async {
+        guard isCapturing, captureSession == session, deviceCapture != nil else { return }
+        var address = Self.deviceIsAliveAddress
+        var isAlive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        // A device that is already gone fails the read; treat that as disconnected too.
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &isAlive)
+        guard status != noErr || isAlive == 0 else { return }
+        Log.audioEngine.error("Selected device \(deviceID) disconnected during capture")
+        await onCaptureFailure?(.audioDeviceDisconnected)
+    }
+
+    private func stopWatchingSelectedDevice() {
+        guard let listener = deviceAliveListener else { return }
+        var address = Self.deviceIsAliveAddress
+        AudioObjectRemovePropertyListenerBlock(listener.deviceID, &address, nil, listener.block)
+        deviceAliveListener = nil
+    }
+
+    private static let deviceIsAliveAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
 
     /// Restarts capture after AVAudioEngine stopped itself because the IO unit's
     /// configuration changed (e.g. Bluetooth A2DP -> HFP). Keeps already-captured audio.
@@ -389,6 +435,7 @@ actor AudioEngine {
         levelContinuation = nil
         audioContinuation?.finish()
         audioContinuation = nil
+        stopWatchingSelectedDevice()
         deviceCapture?.stop()
         deviceCapture = nil
         if let engine {
