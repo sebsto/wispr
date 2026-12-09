@@ -12,7 +12,7 @@ import os
 
 // MARK: - Reusable Components
 
-private struct SectionHeader: View {
+struct SectionHeader: View {
     let title: String
     let systemImage: String
     let tint: Color
@@ -36,7 +36,7 @@ private struct SectionHeader: View {
 
 /// A page of the Settings window, listed in the sidebar.
 enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
-    case shortcut, audioDevice, recognition, afterTranscription, feedback, meeting, general
+    case shortcut, audioDevice, recognition, afterTranscription, feedback, meeting, export, general
 
     var id: String { rawValue }
 
@@ -48,6 +48,7 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .afterTranscription: "After Transcription"
         case .feedback: "Feedback"
         case .meeting: "Meeting"
+        case .export: "Export"
         case .general: "General"
         }
     }
@@ -60,6 +61,7 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .afterTranscription: .teal
         case .feedback: .mint
         case .meeting: .indigo
+        case .export: .green
         case .general: .secondary
         }
     }
@@ -82,7 +84,7 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
             switch self {
             case .input: [.shortcut, .audioDevice]
             case .text: [.recognition, .afterTranscription]
-            case .app: [.feedback, .meeting, .general]
+            case .app: [.feedback, .meeting, .export, .general]
             }
         }
     }
@@ -163,6 +165,10 @@ struct SettingsView: View {
     /// looking like the setting was ignored.
     @State private var transcriptsFolderError: String?
 
+    /// Note-taking apps found on this Mac that meeting transcripts can be exported to.
+    /// Refreshed each time the window appears, so installing Obsidian shows the
+    /// section without restarting Wispr.
+    @State private var exportDestinations: [TranscriptExportDestination] = []
 
     private let audioEngine: AudioEngine
     private let whisperService: any TranscriptionEngine
@@ -187,6 +193,7 @@ struct SettingsView: View {
                 case .afterTranscription: afterTranscriptionSection
                 case .feedback: feedbackSection
                 case .meeting: meetingSection
+                case .export: TranscriptExportSection(destinations: exportDestinations)
                 case .general: generalSection
                 }
             }
@@ -201,6 +208,7 @@ struct SettingsView: View {
             Text("All settings will be reset to their original values. This cannot be undone.")
         }
         .task {
+            exportDestinations = TranscriptExportDestination.detected()
             textCorrectionService.checkAvailability()
             await loadAudioDevices()
         }
@@ -233,7 +241,7 @@ struct SettingsView: View {
         List(selection: $selectedPane) {
             ForEach(SettingsPane.Group.allCases) { group in
                 Section(group.title) {
-                    ForEach(group.panes) { pane in
+                    ForEach(group.panes.filter { $0 != .export || !exportDestinations.isEmpty }) { pane in
                         Label {
                             Text(pane.title)
                         } icon: {
@@ -259,6 +267,7 @@ struct SettingsView: View {
         case .afterTranscription: SFSymbols.textOutput
         case .feedback: SFSymbols.feedback
         case .meeting: SFSymbols.meeting
+        case .export: SFSymbols.export
         case .general: SFSymbols.settings
         }
     }
