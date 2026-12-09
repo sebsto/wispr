@@ -561,7 +561,7 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
         return Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
     }
 
-    /// Averages all channels into a reused mono buffer. AVAudioConverter's `downmix`
+    /// Mixes the channels that carry signal into a reused mono buffer. AVAudioConverter's `downmix`
     /// outputs silence for discrete (more than 2 channel) layouts, so mix here instead.
     private func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let channelCount = Int(buffer.format.channelCount)
@@ -576,7 +576,16 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
         }
         guard let mono = monoBuffer, let output = mono.floatChannelData?[0] else { return nil }
 
-        let scale = 1 / Float(channelCount)
+        // Divide by the channels that carry signal, not all of them: with the voice on
+        // one channel of 8, averaging all 8 would make it about 18 dB quieter.
+        var activeChannels = 0
+        for channel in 0..<channelCount {
+            for frame in 0..<Int(frames) where abs(input[channel][frame]) > 1e-4 {
+                activeChannels += 1
+                break
+            }
+        }
+        let scale = 1 / Float(max(1, activeChannels))
         for frame in 0..<Int(frames) {
             var sum: Float = 0
             for channel in 0..<channelCount { sum += input[channel][frame] }
