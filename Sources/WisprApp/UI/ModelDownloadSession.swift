@@ -79,7 +79,7 @@ final class ModelDownloadSession {
                 try Task.checkCancellation()
                 switch update.phase {
                 case .downloading:
-                    guard update.fractionCompleted != progress else { continue }
+                    guard update.fractionCompleted != progress || update.totalBytes != totalBytes else { continue }
                     lastProgressUpdate = .now
                     progress = update.fractionCompleted
                     downloadedBytes = update.bytesDownloaded

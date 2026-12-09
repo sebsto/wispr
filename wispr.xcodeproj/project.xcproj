@@ -161,6 +161,7 @@
             { "path": "CLIInstallDialog.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MenuBarController.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "ModelDownloadProgressView.swift", "target-membership": [ "WisprApp/compile-sources" ] },
+            { "path": "ModelDownloadSession.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "ModelManagementView.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "RecordingOverlayPanel.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "RecordingOverlayView.swift", "target-membership": [ "WisprApp/compile-sources" ] },

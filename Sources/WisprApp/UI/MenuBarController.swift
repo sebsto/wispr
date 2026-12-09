@@ -89,8 +89,14 @@ final class MenuBarController {
     /// Retained reference to the settings window.
     private var settingsWindow: NSWindow?
 
+    /// Clears `settingsWindow` when the user closes it, releasing its SwiftUI hierarchy.
+    private var settingsCloseTask: Task<Void, Never>?
+
     /// Retained reference to the model management window.
     private var modelManagementWindow: NSWindow?
+
+    /// Clears `modelManagementWindow` when the user closes it, releasing its SwiftUI hierarchy.
+    private var modelManagementCloseTask: Task<Void, Never>?
 
     /// Retained reference to the CLI install window.
     private var cliInstallWindow: NSWindow?
@@ -628,6 +634,14 @@ final class MenuBarController {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         settingsWindow = window
+        settingsCloseTask?.cancel()
+        settingsCloseTask = Task { [weak self, weak window] in
+            for await _ in NotificationCenter.default.notifications(named: NSWindow.willCloseNotification, object: window) {
+                guard let self, self.settingsWindow === window else { return }
+                self.settingsWindow = nil
+                return
+            }
+        }
     }
 
     /// Opens the Model Management window.
@@ -662,6 +676,14 @@ final class MenuBarController {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         modelManagementWindow = window
+        modelManagementCloseTask?.cancel()
+        modelManagementCloseTask = Task { [weak self, weak window] in
+            for await _ in NotificationCenter.default.notifications(named: NSWindow.willCloseNotification, object: window) {
+                guard let self, self.modelManagementWindow === window else { return }
+                self.modelManagementWindow = nil
+                return
+            }
+        }
     }
 
     /// Sets language to auto-detect mode.
