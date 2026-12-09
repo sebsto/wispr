@@ -57,6 +57,8 @@ final class TranscriptExportCoordinator {
     private let settings: SettingsStore
     private let detector: any AppInstallDetecting
     private let notifier: any TranscriptExportNotifying
+    /// The most recently started export, or `nil` when none has run.
+    private var pendingExport: Task<Void, Never>?
     private let export: @Sendable (MeetingTranscript, TranscriptExportConfig) throws -> TranscriptExporter.Result
 
     /// - Parameters:
@@ -97,6 +99,25 @@ final class TranscriptExportCoordinator {
     /// or a network volume. Settings and notifications are updated back on the main
     /// actor once each write finishes.
     func exportIfConfigured(_ transcript: MeetingTranscript) async {
+        // Exports run one after another, and the latest is kept so the app can wait
+        // for it before quitting.
+        let previous = pendingExport
+        let task = Task {
+            await previous?.value
+            await runExports(of: transcript)
+        }
+        pendingExport = task
+        await task.value
+    }
+
+    /// Returns once every export started so far has finished.
+    ///
+    /// Called before the app quits, so a copy still being written is not cut off.
+    func waitForPendingExports() async {
+        await pendingExport?.value
+    }
+
+    private func runExports(of transcript: MeetingTranscript) async {
         for job in readyJobs() {
             let export = self.export
             let config = job.config

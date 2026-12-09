@@ -352,6 +352,16 @@ final class WisprAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         onboardingWindow = nil
     }
 
+    /// Delays quitting until an export that is still being written has finished.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let meetingStateManager else { return .terminateNow }
+        Task {
+            await meetingStateManager.waitForPendingExports()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         overlayObservationTask?.cancel()
         meetingObservationTask?.cancel()

@@ -89,18 +89,22 @@ nonisolated enum TranscriptMarkdownRenderer {
             .joined(separator: " ")
     }
 
-    /// Local time without a zone suffix, the form note apps recognise as a date and time.
-    private static func isoDate(_ date: Date) -> String {
+    private static let isoDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return formatter.string(from: date)
-    }
+        return formatter
+    }()
 
-    private static var titleDateFormatter: DateFormatter {
+    private static let titleDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter
+    }()
+
+    /// Local time without a zone suffix, the form note apps recognise as a date and time.
+    private static func isoDate(_ date: Date) -> String {
+        isoDateFormatter.string(from: date)
     }
 }

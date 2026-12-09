@@ -257,6 +257,11 @@ final class MeetingStateManager {
         if savedURL != nil { await exportCoordinator.exportIfConfigured(completed) }
     }
 
+    /// Returns once any export of a just-stopped meeting has finished.
+    func waitForPendingExports() async {
+        await exportCoordinator.waitForPendingExports()
+    }
+
     /// Persists an in-progress meeting synchronously, for use on app termination.
     ///
     /// `stopMeeting()` cannot be used from `applicationWillTerminate` because it

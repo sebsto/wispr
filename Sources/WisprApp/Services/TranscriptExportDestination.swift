@@ -65,3 +65,24 @@ nonisolated struct TranscriptExportConfig: Codable, Equatable, Sendable {
     /// the user to choose it again. Cleared by the next successful export or a new pick.
     var folderUnavailable = false
 }
+
+nonisolated extension TranscriptExportConfig {
+    /// Reads stored settings, using the default for any field that is missing.
+    ///
+    /// A field added in a later version is absent from settings saved earlier. Reading
+    /// it with `decodeIfPresent` keeps the user's folder and switch instead of
+    /// failing the whole decode and dropping them.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = TranscriptExportConfig()
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
+        folderBookmark = try container.decodeIfPresent(Data.self, forKey: .folderBookmark)
+        subfolder = try container.decodeIfPresent(String.self, forKey: .subfolder) ?? defaults.subfolder
+        includeFrontmatter =
+            try container.decodeIfPresent(Bool.self, forKey: .includeFrontmatter)
+            ?? defaults.includeFrontmatter
+        folderUnavailable =
+            try container.decodeIfPresent(Bool.self, forKey: .folderUnavailable)
+            ?? defaults.folderUnavailable
+    }
+}
