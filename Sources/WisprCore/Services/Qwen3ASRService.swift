@@ -115,9 +115,6 @@ public actor Qwen3ASRService {
     /// Sample rate Qwen3-ASR expects.
     nonisolated static let sampleRate = 16_000
 
-    /// Audio shorter than this (0.5 s) is treated as empty.
-    nonisolated static let minimumSamples = 8_000
-
     /// Longest window sent to the model in one call (30 s).
     nonisolated static let maxChunkSamples = 30 * sampleRate
 
@@ -439,9 +436,7 @@ extension Qwen3ASRService: TranscriptionEngine {
         onProgress: TranscriptionProgressHandler?
     ) async throws -> TranscriptionResult {
         guard let runner else { throw WisprError.modelNotDownloaded }
-        guard audioSamples.count >= Self.minimumSamples else {
-            throw WisprError.emptyTranscription
-        }
+        let audioSamples = try TranscriptionAudio.paddedForDecoding(audioSamples)
 
         let startTime = Date()
         let hint = Self.languageHint(for: language)
