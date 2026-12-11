@@ -220,7 +220,7 @@ actor AudioEngine: AudioCapturing {
     /// configuration change while it deallocates, and a NotificationCenter sequence still
     /// holding that notification crashes when it releases it.
     private func replaceEngine(with newEngine: AVAudioEngine?) {
-        guard engine !== newEngine else { return }
+        if let engine, engine === newEngine { return }
         let observer = configChangeTask
         observer?.cancel()
         configChangeTask = nil
@@ -236,13 +236,16 @@ actor AudioEngine: AudioCapturing {
 
     /// Handles `AVAudioEngineConfigurationChange` for `audioEngine`, while capturing or kept.
     /// MeetingAudioEngine posts its own notifications; ignore those.
+    ///
+    /// Subscribes to this engine only: other engines post a notification as they deallocate,
+    /// and a sequence that buffered one would crash releasing it (see `replaceEngine`).
     private func observeConfigurationChanges(of audioEngine: AVAudioEngine) {
         let engineID = ObjectIdentifier(audioEngine)
+        let changes = NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange,
+                                                               object: audioEngine)
         configChangeTask?.cancel()
         configChangeTask = Task { [weak self] in
-            for await notification in NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange) {
-                guard let object = notification.object as AnyObject?,
-                      ObjectIdentifier(object) == engineID else { continue }
+            for await _ in changes {
                 guard let self else { return }
                 await self.handleConfigurationChange(engineID: engineID)
             }
@@ -672,6 +675,7 @@ actor AudioEngine: AudioCapturing {
 }
 
 /// Keeps a replaced engine alive across a task until its observer has ended.
+/// Sendable because the engine is only retained, never accessed.
 nonisolated private final class RetainedEngine: @unchecked Sendable {
     private let engine: AVAudioEngine
     init(_ engine: AVAudioEngine) { self.engine = engine }
