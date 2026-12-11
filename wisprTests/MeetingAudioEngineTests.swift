@@ -10,6 +10,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+import Synchronization
 import Testing
 import WisprCore
 
@@ -145,10 +146,10 @@ struct SystemAudioOutputHandlerTests {
 
     @Test("Handler stores callback and can be used as SCStreamOutput")
     func testHandlerCallbackWithSamples() {
-        nonisolated(unsafe) var receivedSamples: [Float]?
+        let receivedSamples = Mutex<[Float]?>(nil)
 
         let handler = SystemAudioOutputHandler { samples in
-            receivedSamples = samples
+            receivedSamples.withLock { $0 = samples }
         }
 
         // Verify the handler conforms to SCStreamOutput by checking it's the right type.
@@ -158,6 +159,6 @@ struct SystemAudioOutputHandlerTests {
 
         // The callback hasn't been invoked yet since we haven't sent any sample buffers
         #expect(
-            receivedSamples == nil, "Callback should not be invoked until stream delivers samples")
+            receivedSamples.withLock { $0 } == nil, "Callback should not be invoked until stream delivers samples")
     }
 }

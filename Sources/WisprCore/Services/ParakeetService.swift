@@ -16,10 +16,10 @@ import os
 public actor ParakeetService {
     // MARK: - V3 State
     nonisolated public static let downloadedKey = "parakeetV3Downloaded"
-    nonisolated(unsafe) private var asrManager: AsrManager?
+    private var asrManager: AsrManager?
 
     // MARK: - EOU State
-    nonisolated(unsafe) private var eouManager: StreamingEouAsrManager?
+    private var eouManager: StreamingEouAsrManager?
 
     // MARK: - Shared State
     private let defaults: UserDefaults
