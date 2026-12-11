@@ -53,7 +53,7 @@ private nonisolated final class FakeDefaultInput: Sendable {
     }
 }
 
-@Suite("AudioEngine releases the device for a Bluetooth default input")
+@Suite("AudioEngine releases the device for a Bluetooth default input", .serialized)
 struct BluetoothDefaultEngineTests {
 
     @Test("No engine is prepared at launch while the default input is Bluetooth")
@@ -101,8 +101,31 @@ struct BluetoothDefaultEngineTests {
         await engine.prepareCapture()
         #expect(await engine.hasKeptEngine)
 
+        // The kept engine posts a configuration change once it has followed the new default.
         defaultInput.isBluetooth = true
-        await engine.keptEngineReconfigured()
+        await engine.postKeptEngineConfigurationChange()
+        #expect(await released(engine))
+    }
+
+    @Test("The engine is released at stop when a microphone was selected during the dictation",
+          .enabled(if: isLocalTestEnvironment, "Requires microphone permission"))
+    func engineIsReleasedAtStopAfterSelectingMicrophone() async throws {
+        // A kept default-input engine would follow the default to a headset while the
+        // selected microphone records, holding the headset in HFP (#133).
+        let engine = AudioEngine(defaultInputIsBluetooth: { false })
+        _ = try await engine.startCapture()
+        let device = try #require(await engine.availableInputDevices().first)
+        try await engine.setInputDevice(device.id)
+        _ = await engine.stopCapture()
         #expect(await !engine.hasKeptEngine)
+    }
+
+    /// Waits up to a second for the engine to release its kept engine.
+    private func released(_ engine: AudioEngine) async -> Bool {
+        for _ in 0..<50 {
+            if await !engine.hasKeptEngine { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
     }
 }
