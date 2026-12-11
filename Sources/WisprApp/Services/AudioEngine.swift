@@ -12,20 +12,84 @@ import CoreAudio
 import os
 import Synchronization
 
+protocol AudioCapturing: Actor {
+    func setInputDevice(_ deviceID: AudioDeviceID?) async throws
+    func deviceIDForUID(_ uid: String) async -> AudioDeviceID?
+    func prepareCapture() async
+    func startCapture() async throws -> AsyncStream<Float>
+    func stopCapture() async -> [Float]
+    func cancelCapture() async
+    var captureStream: AsyncStream<[Float]> { get async }
+    /// Called when an active capture fails and can't recover, e.g. the device is gone.
+    func setOnCaptureFailure(_ handler: (@Sendable (WisprError) async -> Void)?) async
+}
+
+/// Each tap owns its buffer. Synchronous appends cannot be overtaken by an
+/// actor task stopping capture, or leak into the next recording session.
+nonisolated final class CaptureAudioBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var finished = false
+    private let levels: AsyncStream<Float>.Continuation
+    private var chunks: AsyncStream<[Float]>.Continuation?
+
+    init(levels: AsyncStream<Float>.Continuation) {
+        self.levels = levels
+    }
+
+    func append(_ data: [Float]) {
+        guard !data.isEmpty else { return }
+        lock.withLock {
+            guard !finished else { return }
+            samples.append(contentsOf: data)
+            let rms = sqrt(data.reduce(0) { $0 + $1 * $1 } / Float(data.count))
+            levels.yield(min(max(rms * 5, 0), 1))
+            chunks?.yield(data)
+        }
+    }
+
+    func stream() -> AsyncStream<[Float]> {
+        lock.withLock {
+            let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
+            if finished {
+                continuation.finish()
+            } else {
+                // Replay audio captured before this subscriber attached.
+                if !samples.isEmpty { continuation.yield(samples) }
+                chunks?.finish()
+                chunks = continuation
+            }
+            return stream
+        }
+    }
+
+    func finish() -> [Float] {
+        lock.withLock {
+            finished = true
+            levels.finish()
+            chunks?.finish()
+            chunks = nil
+            let captured = samples
+            samples.removeAll()
+            return captured
+        }
+    }
+}
+
 /// Actor responsible for audio capture using AVAudioEngine.
 /// Provides real-time audio level streaming and recorded audio data.
 ///
 /// ## Privacy Guarantees (Requirements 11.1, 11.2)
 ///
 /// - **No temporary audio files**: All audio data is captured and held exclusively
-///   in an in-memory `[Float]` buffer (`audioBuffer`). No audio is ever written to
+///   in an in-memory `[Float]` buffer. No audio is ever written to
 ///   disk as a temporary file, so there is nothing to clean up on the file system.
 /// - **Immediate buffer cleanup**: When `stopCapture()` is called, the in-memory
-///   buffer is copied for return and then immediately cleared via `teardownCapture()`.
+///   buffer is copied for return and then immediately cleared.
 ///   When `cancelCapture()` is called, the buffer is discarded without returning data.
 /// - **No network connections**: Audio capture uses only local `AVAudioEngine` APIs.
 ///   No audio data is transmitted over any network connection.
-actor AudioEngine {
+actor AudioEngine: AudioCapturing {
     // MARK: - State
     private var engine: AVAudioEngine?
     /// Active when capturing from an explicitly selected device (bypasses AVAudioEngine).
@@ -35,9 +99,7 @@ actor AudioEngine {
     private var deviceAliveListener: (deviceID: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
     /// Incremented per capture session so suspended work can detect it was superseded.
     private var captureSession = 0
-    private var audioBuffer: [Float] = []
-    private var levelContinuation: AsyncStream<Float>.Continuation?
-    private var audioContinuation: AsyncStream<[Float]>.Continuation?
+    private var captureBuffer: CaptureAudioBuffer?
     private var selectedDeviceID: AudioDeviceID?
     private var isCapturing = false
     private var configChangeTask: Task<Void, Never>?
@@ -61,6 +123,9 @@ actor AudioEngine {
     /// - Parameter deviceID: The AudioDeviceID to use for input
     /// - Throws: WisprError if the device cannot be set
     func setInputDevice(_ deviceID: AudioDeviceID?) throws {
+        if selectedDeviceID != deviceID, !isCapturing {
+            engine = nil
+        }
         selectedDeviceID = deviceID
     }
 
@@ -95,28 +160,38 @@ actor AudioEngine {
     }
     
     // MARK: - Recording
+
+    /// Allocate the default input graph ahead of the hotkey without starting
+    /// the microphone or collecting idle audio.
+    func prepareCapture() {
+        guard !isCapturing, engine == nil, selectedDeviceID == nil else { return }
+        let prepared = AVAudioEngine()
+        _ = prepared.inputNode
+        prepared.prepare()
+        engine = prepared
+    }
     
     /// Starts audio capture and returns a stream of audio levels
     /// - Returns: AsyncStream of Float values representing audio levels (0.0 to 1.0)
     /// - Throws: WisprError if capture cannot be started
     func startCapture() async throws -> AsyncStream<Float> {
+        let requestedAt = Date()
         guard !isCapturing else {
             throw WisprError.audioRecordingFailed("Already capturing")
         }
 
-        // Reset audio buffer
-        audioBuffer.removeAll()
         isCapturing = true
 
         // Create the AsyncStream for audio levels
         let (stream, continuation) = AsyncStream.makeStream(of: Float.self)
-        self.levelContinuation = continuation
+        let captureBuffer = CaptureAudioBuffer(levels: continuation)
+        self.captureBuffer = captureBuffer
         captureSession += 1
         let session = captureSession
 
         if let deviceID = selectedDeviceID {
             do {
-                try await startDeviceCapture(deviceID: deviceID, session: session)
+                try await startDeviceCapture(deviceID: deviceID, session: session, into: captureBuffer, requestedAt: requestedAt)
                 return stream
             } catch is CancellationError {
                 if captureSession == session { teardownCapture() }
@@ -131,7 +206,7 @@ actor AudioEngine {
             }
         }
 
-        let audioEngine = AVAudioEngine()
+        let audioEngine = engine ?? AVAudioEngine()
         self.engine = audioEngine
         let engineID = ObjectIdentifier(audioEngine)
         configurationChangeRecovery = ConfigurationChangeRecovery(
@@ -141,7 +216,7 @@ actor AudioEngine {
         )
 
         do {
-            try await configureAndStart(audioEngine)
+            try await configureAndStart(audioEngine, requestedAt: requestedAt)
         } catch {
             if self.engine === audioEngine {
                 teardownCapture()
@@ -170,8 +245,8 @@ actor AudioEngine {
     }
 
     /// Captures from the system default input. Called on start and again after
-    /// an engine configuration change.
-    private func configureAndStart(_ audioEngine: AVAudioEngine) async throws {
+    /// an engine configuration change. `requestedAt` is set on start only, to log latency.
+    private func configureAndStart(_ audioEngine: AVAudioEngine, requestedAt: Date? = nil) async throws {
         let inputNode = audioEngine.inputNode
 
         // The physical device we will actually capture from.
@@ -212,7 +287,8 @@ actor AudioEngine {
 
         Log.audioEngine.debug("startCapture — device: system default, tapFormat: \(tapFormat?.description ?? "nil (system default)")")
 
-        installCaptureTap(on: inputNode, format: tapFormat)
+        guard let captureBuffer else { throw CancellationError() }
+        installCaptureTap(on: inputNode, format: tapFormat, into: captureBuffer, requestedAt: requestedAt)
 
         audioEngine.prepare()
 
@@ -224,21 +300,22 @@ actor AudioEngine {
         }
     }
 
-    /// Installs the tap that converts hardware buffers to 16kHz mono and feeds the buffer.
-    private func installCaptureTap(on inputNode: AVAudioInputNode, format tapFormat: AVAudioFormat?) {
-        let converter = CaptureBufferConverter(targetFormat: targetFormat)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
-            guard let self, let samples = converter.convert(buffer) else { return }
-            Task {
-                await self.processAudioBufferData(samples)
-            }
+    /// Installs the tap that converts hardware buffers to 16kHz mono and appends them
+    /// to the session's buffer synchronously, so a stop can't overtake the last chunk.
+    private func installCaptureTap(on inputNode: AVAudioInputNode, format tapFormat: AVAudioFormat?,
+                                   into captureBuffer: CaptureAudioBuffer, requestedAt: Date?) {
+        let converter = CaptureBufferConverter(targetFormat: targetFormat, requestedAt: requestedAt)
+        inputNode.installTap(onBus: 0, bufferSize: 256, format: tapFormat) { buffer, _ in
+            guard let samples = converter.convert(buffer) else { return }
+            captureBuffer.append(samples)
         }
     }
 
     /// Captures from an explicitly selected device through an input-only AUHAL.
     /// AVAudioEngine's IO unit follows the system default device, so with a Bluetooth
     /// headset as default it reverts `setDeviceID` and switches the headset to HFP (#133).
-    private func startDeviceCapture(deviceID: AudioDeviceID, session: Int) async throws {
+    private func startDeviceCapture(deviceID: AudioDeviceID, session: Int,
+                                    into captureBuffer: CaptureAudioBuffer, requestedAt: Date) async throws {
         let device = CoreAudioDevice(id: deviceID)
         let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
             || device.transportType == kAudioDeviceTransportTypeBluetoothLE
@@ -248,12 +325,10 @@ actor AudioEngine {
             guard isCapturing, captureSession == session else { throw CancellationError() }
         }
 
-        let converter = CaptureBufferConverter(targetFormat: targetFormat)
-        let capture = try InputDeviceCapture(deviceID: deviceID) { [weak self] buffer in
-            guard let self, let samples = converter.convert(buffer) else { return }
-            Task {
-                await self.processAudioBufferData(samples)
-            }
+        let converter = CaptureBufferConverter(targetFormat: targetFormat, requestedAt: requestedAt)
+        let capture = try InputDeviceCapture(deviceID: deviceID) { buffer in
+            guard let samples = converter.convert(buffer) else { return }
+            captureBuffer.append(samples)
         }
         try capture.start()
         deviceCapture = capture
@@ -334,14 +409,25 @@ actor AudioEngine {
             return []
         }
         
-        let capturedAudio = audioBuffer
+        // Stop delivery before snapshotting. Stopping the input unit or the engine waits
+        // for an in-flight callback, so every buffer has been appended, including the last.
+        stopWatchingSelectedDevice()
+        deviceCapture?.stop()
+        deviceCapture = nil
+        engine?.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        configChangeTask?.cancel()
+        configChangeTask = nil
+        configurationChangeRecovery = nil
+        let capturedAudio = captureBuffer?.finish() ?? []
+        captureBuffer = nil
+        isCapturing = false
         
         let sampleCount = capturedAudio.count
         let duration = Double(sampleCount) / 16000.0
-        let peak = capturedAudio.reduce(Float(0)) { max($0, abs($1)) }
-        Log.audioEngine.debug("stopCapture — samples: \(sampleCount), duration: \(duration, format: .fixed(precision: 2))s, peak: \(peak, format: .fixed(precision: 3))")
+        Log.audioEngine.info("stopCapture: \(sampleCount, privacy: .public) samples, \(duration, privacy: .public) seconds")
         
-        teardownCapture()
+        // Retain the stopped graph for the next press; no microphone runs idle.
         return capturedAudio
     }
     
@@ -355,13 +441,12 @@ actor AudioEngine {
     /// Used by EOU monitoring to feed audio to the streaming transcription engine.
     /// Returns a finished stream if no capture is active.
     var captureStream: AsyncStream<[Float]> {
-        let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
-        if isCapturing {
-            self.audioContinuation = continuation
-        } else {
+        if isCapturing, let captureBuffer {
+            return captureBuffer.stream()
+        }
+        return AsyncStream { continuation in
             continuation.finish()
         }
-        return stream
     }
     
     // MARK: - Device Monitoring & Fallback
@@ -431,10 +516,6 @@ actor AudioEngine {
         isCapturing = false
         configChangeTask?.cancel()
         configChangeTask = nil
-        levelContinuation?.finish()
-        levelContinuation = nil
-        audioContinuation?.finish()
-        audioContinuation = nil
         stopWatchingSelectedDevice()
         deviceCapture?.stop()
         deviceCapture = nil
@@ -444,7 +525,8 @@ actor AudioEngine {
         }
         self.engine = nil
         configurationChangeRecovery = nil
-        audioBuffer.removeAll()
+        _ = captureBuffer?.finish()
+        captureBuffer = nil
     }
 
     /// Waits for a Bluetooth device to complete the A2DP → HFP/SCO profile
@@ -488,25 +570,6 @@ actor AudioEngine {
         return ids
     }
     
-    private func processAudioBufferData(_ bufferData: [Float]) {
-        guard isCapturing, let continuation = levelContinuation else { return }
-        
-        // Append to our audio buffer for later retrieval
-        audioBuffer.append(contentsOf: bufferData)
-        
-        // Calculate RMS level for the stream
-        let sumOfSquares = bufferData.reduce(0.0) { $0 + $1 * $1 }
-        let rms = sqrt(sumOfSquares / Float(bufferData.count))
-        
-        // Normalize to 0.0 - 1.0 range (assuming typical speech is around -20dB to 0dB)
-        let normalizedLevel = min(max(rms * 5.0, 0.0), 1.0)
-        
-        // Send level to the stream
-        continuation.yield(normalizedLevel)
-        
-        // Also yield raw audio chunks for streaming transcription (EOU monitoring)
-        audioContinuation?.yield(bufferData)
-    }
 }
 
 // MARK: - Configuration Change Recovery
@@ -559,9 +622,12 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
     private var sampleRateRatio: Double = 0
     private var hasLoggedFirstBuffer = false
     private var monoBuffer: AVAudioPCMBuffer?
+    /// When capture was requested, to log the latency of the first buffer.
+    private let requestedAt: Date?
 
-    init(targetFormat: AVAudioFormat) {
+    init(targetFormat: AVAudioFormat, requestedAt: Date? = nil) {
         self.targetFormat = targetFormat
+        self.requestedAt = requestedAt
     }
 
     /// Returns the converted samples, or `nil` if the buffer could not be converted.
@@ -611,7 +677,12 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
 
         if !hasLoggedFirstBuffer {
             hasLoggedFirstBuffer = true
-            Log.audioEngine.debug("First buffer — inputFrames: \(buffer.frameLength), outputFrames: \(outputBuffer.frameLength)")
+            if let requestedAt {
+                let latencyMs = Date().timeIntervalSince(requestedAt) * 1000
+                Log.audioEngine.info("First microphone buffer after \(latencyMs, privacy: .public) ms; input frames: \(buffer.frameLength), output frames: \(outputBuffer.frameLength)")
+            } else {
+                Log.audioEngine.debug("First buffer — inputFrames: \(buffer.frameLength), outputFrames: \(outputBuffer.frameLength)")
+            }
         }
         return Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
     }

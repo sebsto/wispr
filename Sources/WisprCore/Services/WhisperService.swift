@@ -38,7 +38,7 @@ public actor WhisperService {
     
     /// Active download tracking keyed by model name
     /// Stores true when a model is being downloaded (for concurrent download prevention)
-    private var downloadTasks: [String: Bool] = [:]
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
 
     public init() {}
 
@@ -155,19 +155,22 @@ public actor WhisperService {
     public func downloadModel(_ model: ModelInfo) async -> AsyncThrowingStream<DownloadProgress, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: DownloadProgress.self)
         
-        // Requirement 7.4: Handle concurrent download tasks
+        // Requirement 7.4: Handle concurrent download tasks.
+        // A cancelled download may still be winding down (its consumer went
+        // away); wait for it so a restart does not fail as "already downloading".
+        if let existing = downloadTasks[model.id], existing.isCancelled {
+            await existing.value
+        }
         guard downloadTasks[model.id] == nil else {
             continuation.finish(throwing: WisprError.modelDownloadFailed("Model \(model.displayName) is already being downloaded"))
             return stream
         }
-        
-        downloadTasks[model.id] = true
-        
+
         let totalBytes = model.estimatedSize
         
         // Use Task to drive the download within the actor
         // This is the accepted pattern for AsyncStream production per the spec
-        Task {
+        let task = Task {
             defer {
                 self.downloadTasks.removeValue(forKey: model.id)
             }
@@ -244,7 +247,10 @@ public actor WhisperService {
                 continuation.finish(throwing: WisprError.modelDownloadFailed("Failed to download \(model.displayName): \(error.localizedDescription)"))
             }
         }
-        
+        downloadTasks[model.id] = task
+        // Stop the download when the consumer stops reading the stream.
+        continuation.onTermination = { _ in task.cancel() }
+
         return stream
     }
     
@@ -465,12 +471,7 @@ public actor WhisperService {
         let audioDuration = Double(sampleCount) / 16000.0
         Log.whisperService.debug("transcribe — samples: \(sampleCount), duration: \(audioDuration, format: .fixed(precision: 2))s")
 
-        // Guard against audio too short for meaningful transcription.
-        // WhisperKit needs at least ~0.5s of audio to produce results.
-        guard audioSamples.count >= 8000 else {
-            Log.whisperService.debug("transcribe — audio too short (\(audioSamples.count) samples), skipping")
-            throw WisprError.emptyTranscription
-        }
+        let decodingSamples = try TranscriptionAudio.paddedForDecoding(audioSamples)
 
         let startTime = Date()
 
@@ -500,7 +501,7 @@ public actor WhisperService {
                 onProgress: onProgress
             )
             let results = try await whisperKit.transcribe(
-                audioArray: audioSamples,
+                audioArray: decodingSamples,
                 decodeOptions: DecodingOptions(
                     language: languageCode,
                     detectLanguage: languageCode == nil

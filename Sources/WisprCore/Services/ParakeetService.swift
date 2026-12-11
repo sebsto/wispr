@@ -143,11 +143,11 @@ public actor ParakeetService {
 
     private func transcribeWithEou(_ audioSamples: [Float]) async throws -> TranscriptionResult {
         guard let manager = eouManager else { throw WisprError.modelNotDownloaded }
-        guard audioSamples.count >= 8000 else { throw WisprError.emptyTranscription }
+        let decodingSamples = try TranscriptionAudio.paddedForDecoding(audioSamples)
 
         await manager.reset()
         let startTime = Date()
-        let buffer = try createPCMBuffer(from: audioSamples, sampleRate: 16000)
+        let buffer = try createPCMBuffer(from: decodingSamples, sampleRate: 16000)
         _ = try await manager.process(audioBuffer: buffer)
         let text = try await manager.finish()
 
@@ -251,6 +251,11 @@ extension ParakeetService: TranscriptionEngine {
     public func downloadModel(_ model: ModelInfo) async -> AsyncThrowingStream<DownloadProgress, Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: DownloadProgress.self)
 
+        // A cancelled download may still be winding down; wait for it so a
+        // restart does not fail as "already downloading".
+        if let existing = downloadTasks[model.id], existing.isCancelled {
+            await existing.value
+        }
         guard downloadTasks[model.id] == nil else {
             continuation.finish(throwing: WisprError.modelDownloadFailed("Model \(model.displayName) is already being downloaded"))
             return stream
@@ -319,6 +324,8 @@ extension ParakeetService: TranscriptionEngine {
         }
 
         downloadTasks[model.id] = task
+        // Stop the download when the consumer stops reading the stream.
+        continuation.onTermination = { _ in task.cancel() }
 
         return stream
     }
@@ -514,10 +521,7 @@ extension ParakeetService: TranscriptionEngine {
             throw WisprError.modelNotDownloaded
         }
 
-        guard audioSamples.count >= 8000 else {
-            Log.whisperService.debug("ParakeetService — audio too short (\(audioSamples.count) samples), skipping")
-            throw WisprError.emptyTranscription
-        }
+        let decodingSamples = try TranscriptionAudio.paddedForDecoding(audioSamples)
 
         let startTime = Date()
 
@@ -547,7 +551,7 @@ extension ParakeetService: TranscriptionEngine {
 
         var decoderState = try TdtDecoderState()
         let result = try await asrManager.transcribe(
-            audioSamples,
+            decodingSamples,
             decoderState: &decoderState,
             language: Self.fluidAudioLanguage(for: language)
         )

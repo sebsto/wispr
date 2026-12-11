@@ -46,7 +46,7 @@ final class StateManager {
 
     // MARK: - Dependencies
 
-    private let audioEngine: AudioEngine
+    private let audioEngine: any AudioCapturing
     private let whisperService: any TranscriptionEngine
     private let textInsertionService: any TextInserting
     private let textCorrectionService: any TextCorrecting
@@ -64,6 +64,9 @@ final class StateManager {
     /// Task for monitoring end-of-utterance detection in hands-free mode.
     private var eouMonitoringTask: Task<Void, Never>?
 
+    /// Key-up can arrive while the microphone is still starting.
+    private var recordingStartTask: Task<AsyncStream<Float>, Error>?
+
     // MARK: - Initialization
 
     /// Creates a new StateManager with all required service dependencies.
@@ -77,7 +80,7 @@ final class StateManager {
     ///   - permissionManager: The permission manager.
     ///   - settingsStore: The persistent settings store.
     init(
-        audioEngine: AudioEngine,
+        audioEngine: any AudioCapturing,
         whisperService: any TranscriptionEngine,
         textInsertionService: any TextInserting,
         textCorrectionService: any TextCorrecting,
@@ -142,6 +145,7 @@ final class StateManager {
     private func setupHotkeyCallbacks() {
         hotkeyMonitor.onHotkeyDown = { [weak self] in
             guard let self else { return }
+            Log.stateManager.info("Dictation hotkey pressed")
             Task { @MainActor in
                 if self.settingsStore.handsFreeMode {
                     await self.toggleRecording()
@@ -153,6 +157,7 @@ final class StateManager {
 
         hotkeyMonitor.onHotkeyUp = { [weak self] in
             guard let self else { return }
+            Log.stateManager.info("Dictation hotkey released")
             Task { @MainActor in
                 if !self.settingsStore.handsFreeMode {
                     await self.endRecording()
@@ -426,19 +431,15 @@ final class StateManager {
         appState = .recording
         errorMessage = nil
 
-        soundFeedback.play(.recordingStarted)
-
-        // Requirement 17.3, 17.11: Announce state change to assistive technologies
-        AccessibilityNotification.Announcement("Recording started")
-            .post()
-
-        do {
+        let deviceUID = settingsStore.selectedAudioDeviceUID
+        let audioEngine = self.audioEngine
+        let startTask = Task {
             // Requirement 8.2: Use the user's selected input device.
             // Always set the device (including nil) so a previously-selected
             // device doesn't persist when the user switches back to "System Default".
             // A saved device that is no longer available is an error, not a silent
             // fallback to the system default.
-            if let deviceUID = settingsStore.selectedAudioDeviceUID {
+            if let deviceUID {
                 guard let deviceID = await audioEngine.deviceIDForUID(deviceUID) else {
                     Log.stateManager.error("beginRecording — selected device UID '\(deviceUID)' not found")
                     throw WisprError.audioRecordingFailed("Selected microphone is unavailable")
@@ -455,8 +456,17 @@ final class StateManager {
             }
 
             // Requirement 2.1: Start audio capture
-            let levelStream = try await audioEngine.startCapture()
+            return try await audioEngine.startCapture()
+        }
+        recordingStartTask = startTask
+
+        do {
+            let levelStream = try await startTask.value
+            guard appState == .recording else { return }
             audioLevelStream = levelStream
+            // The ready cue must follow microphone startup, never precede it.
+            soundFeedback.play(.recordingStarted)
+            AccessibilityNotification.Announcement("Recording started").post()
             // Start EOU monitoring only in hands-free mode.
             // Push-to-talk users control duration by holding the key,
             // so auto-stopping on silence would be unexpected.
@@ -468,9 +478,11 @@ final class StateManager {
             // already handled the (empty) session.
             Log.stateManager.debug("beginRecording — capture cancelled before it started")
         } catch let error as WisprError {
-            await handleError(error)
+            if appState == .recording { await handleError(error) }
         } catch {
-            await handleError(.audioRecordingFailed(error.localizedDescription))
+            if appState == .recording {
+                await handleError(.audioRecordingFailed(error.localizedDescription))
+            }
         }
     }
 
@@ -502,17 +514,30 @@ final class StateManager {
         // Only end if we're actually recording
         guard appState == .recording else { return }
 
+        // Claim this release before suspending, so another release cannot stop
+        // the same session twice. Wait for startup rather than stopping an
+        // engine that has not started yet and stranding the new recording.
+        appState = .processing
+        do {
+            _ = try await recordingStartTask?.value
+        } catch {
+            await handleError(.audioRecordingFailed(error.localizedDescription))
+            return
+        }
+        recordingStartTask = nil
+
         // Cancel any active EOU monitoring so it doesn't race with this path
         cancelEouMonitoring()
+
+        // Keep the end of the last word and the final hardware buffer when the
+        // user releases the hotkey while still finishing a syllable.
+        try? await Task.sleep(for: .milliseconds(200))
 
         // Requirement 2.2: Stop capture and get audio samples
         let audioSamples = await audioEngine.stopCapture()
         audioLevelStream = nil
 
         Log.stateManager.debug("endRecording — received \(audioSamples.count) samples from stopCapture()")
-
-        // Requirement 3.6: Transition to processing
-        appState = .processing
 
         soundFeedback.play(.recordingStopped)
 
@@ -613,6 +638,7 @@ final class StateManager {
         errorDismissTask?.cancel()
         errorDismissTask = nil
         cancelEouMonitoring()
+        recordingStartTask = nil
         appState = .idle
         errorMessage = nil
         audioLevelStream = nil
@@ -624,6 +650,81 @@ final class StateManager {
         if appState == .loading {
             appState = .idle
             Log.stateManager.debug("markAsReady — app ready for dictation")
+        }
+    }
+
+    // MARK: - Onboarding model
+
+    /// What onboarding must do to get its default model ready.
+    enum OnboardingModelResolution: Equatable {
+        /// The model is loaded and saved as the active model.
+        case ready
+        /// The model must be downloaded first.
+        case needsDownload(ModelInfo)
+        /// Setup failed; the message is shown to the user.
+        case failed(String)
+    }
+
+    /// Gets onboarding's default model (Parakeet V3) ready.
+    ///
+    /// A model already on disk is loaded and made active. Otherwise the caller
+    /// is told to download it, then calls `markModelActive(_:)`.
+    func resolveOnboardingModel() async -> OnboardingModelResolution {
+        let models = await whisperService.availableModels()
+        guard let model = models.first(where: { $0.id == ModelInfo.KnownID.parakeetV3 }) else {
+            return .failed("Could not find Parakeet V3 model. Please restart the app and try again.")
+        }
+
+        switch await whisperService.modelStatus(model.id) {
+        case .active:
+            markModelActive(model.id)
+            return .ready
+        case .downloaded:
+            do {
+                try await whisperService.loadModel(model.id)
+            } catch {
+                return .failed("Failed to load model: \(error.localizedDescription)")
+            }
+            markModelActive(model.id)
+            return .ready
+        default:
+            return .needsDownload(model)
+        }
+    }
+
+    /// Saves `modelId` as the active model after it was downloaded and loaded.
+    func markModelActive(_ modelId: String) {
+        settingsStore.activeModelName = modelId
+    }
+
+    /// The model being activated from Settings, or `nil` when none is.
+    private(set) var activatingModelName: String?
+
+    /// The model the Settings picker shows: the one being activated, else the
+    /// active one.
+    var displayedModelName: String {
+        activatingModelName ?? settingsStore.activeModelName
+    }
+
+    /// Starts activating a model chosen in Settings.
+    ///
+    /// The switch is owned here rather than by the view, so closing Settings
+    /// or switching sidebar sections does not cancel it half way. A choice
+    /// made while another activation runs is ignored.
+    func requestModelActivation(_ modelName: String) {
+        guard !modelName.isEmpty,
+              modelName != settingsStore.activeModelName,
+              activatingModelName == nil else { return }
+        activatingModelName = modelName
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activatingModelName = nil }
+            do {
+                try await self.switchActiveModel(to: modelName)
+            } catch {
+                Log.stateManager.error(
+                    "requestModelActivation — failed to activate '\(modelName)': \(error.localizedDescription)")
+            }
         }
     }
 
@@ -657,6 +758,10 @@ final class StateManager {
             Log.stateManager.debug("loadActiveModel — loading '\(modelName)'")
             try await whisperService.loadModel(modelName)
             Log.stateManager.debug("loadActiveModel — '\(modelName)' loaded successfully")
+            if permissionManager.microphoneStatus == .authorized,
+               settingsStore.selectedAudioDeviceUID == nil {
+                await audioEngine.prepareCapture()
+            }
             markAsReady()
         } catch {
             Log.stateManager.error("loadActiveModel — failed to load '\(modelName)': \(error.localizedDescription)")

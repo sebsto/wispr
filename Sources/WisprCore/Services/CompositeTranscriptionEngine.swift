@@ -60,6 +60,8 @@ public actor CompositeTranscriptionEngine: TranscriptionEngine {
                 for try await progress in innerStream {
                     continuation.yield(progress)
                 }
+                // A cancelled consumer ends the loop early; that is not a finished download.
+                try Task.checkCancellation()
                 await engine.setActiveEngine(idx)
                 continuation.finish()
             } catch {
