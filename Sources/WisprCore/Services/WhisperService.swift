@@ -29,9 +29,7 @@ public actor WhisperService {
     // MARK: - State
     
     /// The active WhisperKit instance
-    /// Note: WhisperKit may not be Sendable, so we use nonisolated(unsafe) to suppress warnings
-    /// This is safe because WhisperKit is only accessed within the actor's isolation domain
-    nonisolated(unsafe) private var whisperKit: WhisperKit?
+    private var whisperKit: WhisperKit?
     
     /// Name of the currently active model
     private var activeModelName: String?
