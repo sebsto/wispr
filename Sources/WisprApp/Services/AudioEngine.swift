@@ -587,7 +587,9 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
         // buffer holds; supplying the same buffer again duplicates audio.
         let consumed = Mutex(false)
         var conversionError: NSError?
-        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+        // The input block is only called while convert(to:error:withInputFrom:) runs, so it
+        // never escapes; that lets it borrow the noncopyable Mutex. Traps if that is wrong.
+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
             let alreadyGiven = consumed.withLock { value -> Bool in
                 defer { value = true }
                 return value
@@ -598,6 +600,9 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
             }
             outStatus.pointee = .haveData
             return buffer
+        }
+        let status = withoutActuallyEscaping(inputBlock) { escapableInputBlock in
+            converter.convert(to: outputBuffer, error: &conversionError, withInputFrom: escapableInputBlock)
         }
 
         guard status != .error,
