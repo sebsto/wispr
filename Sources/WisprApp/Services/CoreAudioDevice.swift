@@ -115,6 +115,14 @@ nonisolated struct CoreAudioDevice: Sendable {
         return status == noErr ? value : 0
     }
 
+    /// Whether the device is Bluetooth (Classic or LE). Opening its mic switches
+    /// the headset from A2DP to HFP.
+    var isBluetooth: Bool {
+        let transport = transportType
+        return transport == kAudioDeviceTransportTypeBluetooth
+            || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
     /// The device's current nominal sample rate as reported by CoreAudio.
     var nominalSampleRate: Double? {
         var address = AudioObjectPropertyAddress(
