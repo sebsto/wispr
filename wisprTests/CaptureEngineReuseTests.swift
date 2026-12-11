@@ -9,6 +9,7 @@
 
 import Testing
 import AVFoundation
+import Synchronization
 @testable import WisprApp
 
 private func mono(_ rate: Double) -> AVAudioFormat {
@@ -40,6 +41,15 @@ struct CaptureEngineReuseTests {
             nodeInput: mono(16000), nodeOutput: mono(44100), tap: mono(16000)))
         #expect(!CaptureEngineReuse.needsNewEngine(
             nodeInput: mono(48000), nodeOutput: mono(48000), tap: nil))
+    }
+}
+
+/// A default input that a test can switch, like the user does in System Settings.
+private nonisolated final class FakeDefaultInput: Sendable {
+    private let bluetooth = Mutex(false)
+    var isBluetooth: Bool {
+        get { bluetooth.withLock { $0 } }
+        set { bluetooth.withLock { $0 = newValue } }
     }
 }
 
@@ -79,5 +89,20 @@ struct BluetoothDefaultEngineTests {
         _ = try await engine.startCapture()
         _ = await engine.stopCapture()
         #expect(await engine.hasKeptEngine)
+    }
+
+    @Test("A kept engine is released when the default input switches to Bluetooth",
+          .enabled(if: isLocalTestEnvironment, "Requires an audio input device"))
+    func keptEngineIsReleasedOnSwitchToBluetooth() async {
+        // A stopped engine follows the default device: switching to the headset opens
+        // its mic and holds it in HFP until the next dictation.
+        let defaultInput = FakeDefaultInput()
+        let engine = AudioEngine(defaultInputIsBluetooth: { defaultInput.isBluetooth })
+        await engine.prepareCapture()
+        #expect(await engine.hasKeptEngine)
+
+        defaultInput.isBluetooth = true
+        await engine.keptEngineReconfigured()
+        #expect(await !engine.hasKeptEngine)
     }
 }
