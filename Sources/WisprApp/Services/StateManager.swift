@@ -436,16 +436,23 @@ final class StateManager {
         let startTask = Task {
             // Requirement 8.2: Use the user's selected input device.
             // Always set the device (including nil) so a previously-selected
-            // device doesn't persist when the user switches back to "System Default"
-            // or the saved device is no longer available.
-            if let deviceUID,
-               let deviceID = await audioEngine.deviceIDForUID(deviceUID) {
+            // device doesn't persist when the user switches back to "System Default".
+            // A saved device that is no longer available is an error, not a silent
+            // fallback to the system default.
+            if let deviceUID {
+                guard let deviceID = await audioEngine.deviceIDForUID(deviceUID) else {
+                    Log.stateManager.error("beginRecording — selected device UID '\(deviceUID)' not found")
+                    throw WisprError.audioRecordingFailed("Selected microphone is unavailable")
+                }
                 try await audioEngine.setInputDevice(deviceID)
             } else {
-                if let uid = deviceUID {
-                    Log.stateManager.debug("beginRecording — selected device UID '\(uid)' not found, falling back to system default")
-                }
                 try await audioEngine.setInputDevice(nil)
+            }
+
+            // Surface unrecoverable mid-recording failures (e.g. repeated Bluetooth
+            // profile switches) instead of leaving a silent .recording session.
+            await audioEngine.setOnCaptureFailure { [weak self] error in
+                await self?.handleCaptureFailure(error)
             }
 
             // Requirement 2.1: Start audio capture
@@ -466,6 +473,10 @@ final class StateManager {
             if settingsStore.handsFreeMode {
                 await startEouMonitoringIfSupported()
             }
+        } catch is CancellationError {
+            // The hotkey was released before capture finished starting; endRecording()
+            // already handled the (empty) session.
+            Log.stateManager.debug("beginRecording — capture cancelled before it started")
         } catch let error as WisprError {
             if appState == .recording { await handleError(error) }
         } catch {
@@ -473,6 +484,12 @@ final class StateManager {
                 await handleError(.audioRecordingFailed(error.localizedDescription))
             }
         }
+    }
+
+    /// Called by AudioEngine when an active capture cannot be recovered.
+    private func handleCaptureFailure(_ error: WisprError) async {
+        guard appState == .recording else { return }
+        await handleError(error)
     }
 
     /// Ends the current recording session.

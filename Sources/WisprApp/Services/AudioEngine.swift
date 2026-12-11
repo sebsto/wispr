@@ -10,6 +10,7 @@ import Foundation
 import AVFoundation
 import CoreAudio
 import os
+import Synchronization
 
 protocol AudioCapturing: Actor {
     func setInputDevice(_ deviceID: AudioDeviceID?) async throws
@@ -19,6 +20,8 @@ protocol AudioCapturing: Actor {
     func stopCapture() async -> [Float]
     func cancelCapture() async
     var captureStream: AsyncStream<[Float]> { get async }
+    /// Called when an active capture fails and can't recover, e.g. the device is gone.
+    func setOnCaptureFailure(_ handler: (@Sendable (WisprError) async -> Void)?) async
 }
 
 /// Each tap owns its buffer. Synchronous appends cannot be overtaken by an
@@ -89,9 +92,30 @@ nonisolated final class CaptureAudioBuffer: @unchecked Sendable {
 actor AudioEngine: AudioCapturing {
     // MARK: - State
     private var engine: AVAudioEngine?
+    /// Active when capturing from an explicitly selected device (bypasses AVAudioEngine).
+    private var deviceCapture: InputDeviceCapture?
+    /// Watches the selected device while `deviceCapture` runs. The input unit just stops
+    /// delivering buffers when its device goes away, and posts no engine notification.
+    private var deviceAliveListener: (deviceID: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
+    /// Incremented per capture session so suspended work can detect it was superseded.
+    private var captureSession = 0
     private var captureBuffer: CaptureAudioBuffer?
     private var selectedDeviceID: AudioDeviceID?
     private var isCapturing = false
+    private var configChangeTask: Task<Void, Never>?
+    /// Restarts allowed per capture session after the engine stops on a configuration change.
+    nonisolated static let maxConfigurationChangeRestarts = 3
+    private var configurationChangeRecovery: ConfigurationChangeRecovery?
+    private var onCaptureFailure: (@Sendable (WisprError) async -> Void)?
+
+    /// WhisperKit and Parakeet require 16kHz mono Float32 audio.
+    /// These parameters are always valid, so the initializer cannot fail.
+    private let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16000,
+        channels: 1,
+        interleaved: false
+    )!
     
     // MARK: - Configuration
     
@@ -103,6 +127,12 @@ actor AudioEngine: AudioCapturing {
             engine = nil
         }
         selectedDeviceID = deviceID
+    }
+
+    /// Sets the handler invoked when an active capture can no longer be recovered
+    /// (e.g. the engine keeps stopping after repeated configuration changes).
+    func setOnCaptureFailure(_ handler: (@Sendable (WisprError) async -> Void)?) {
+        onCaptureFailure = handler
     }
 
     /// Resolves a device UID string to its AudioDeviceID.
@@ -150,63 +180,97 @@ actor AudioEngine: AudioCapturing {
             throw WisprError.audioRecordingFailed("Already capturing")
         }
 
-        // WhisperKit requires 16kHz mono Float32 audio
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16000,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw WisprError.audioRecordingFailed("Failed to create 16kHz target format")
-        }
-
         isCapturing = true
 
         // Create the AsyncStream for audio levels
         let (stream, continuation) = AsyncStream.makeStream(of: Float.self)
         let captureBuffer = CaptureAudioBuffer(levels: continuation)
         self.captureBuffer = captureBuffer
+        captureSession += 1
+        let session = captureSession
+
+        if let deviceID = selectedDeviceID {
+            do {
+                try await startDeviceCapture(deviceID: deviceID, session: session, into: captureBuffer, requestedAt: requestedAt)
+                return stream
+            } catch is CancellationError {
+                if captureSession == session { teardownCapture() }
+                throw CancellationError()
+            } catch {
+                guard isCapturing, captureSession == session else { throw error }
+                // Don't fall back to the system default: with a Bluetooth headset as
+                // default that brings back the A2DP -> HFP switch, unnoticed by the user.
+                Log.audioEngine.error("Selected device \(deviceID) unavailable: \(error.localizedDescription)")
+                teardownCapture()
+                throw WisprError.audioRecordingFailed("Selected microphone is unavailable")
+            }
+        }
 
         let audioEngine = engine ?? AVAudioEngine()
         self.engine = audioEngine
+        let engineID = ObjectIdentifier(audioEngine)
+        configurationChangeRecovery = ConfigurationChangeRecovery(
+            limit: Self.maxConfigurationChangeRestarts,
+            restart: { [weak self] in try await self?.restartAfterConfigurationChange(engineID: engineID) },
+            reportFailure: { [weak self] in await self?.reportCaptureFailure($0, engineID: engineID) }
+        )
+
+        do {
+            try await configureAndStart(audioEngine, requestedAt: requestedAt)
+        } catch {
+            if self.engine === audioEngine {
+                teardownCapture()
+            } else {
+                // Stopped while we were suspended; don't leave the orphaned engine running.
+                audioEngine.stop()
+                audioEngine.inputNode.removeTap(onBus: 0)
+            }
+            throw error
+        }
+
+        // Bluetooth headsets switch A2DP -> HFP when the mic opens. AVAudioEngine then
+        // stops and posts AVAudioEngineConfigurationChange, so restart capture.
+        // MeetingAudioEngine posts its own notifications; ignore those.
+        configChangeTask?.cancel()
+        configChangeTask = Task { [weak self] in
+            for await notification in NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange) {
+                guard let object = notification.object as AnyObject?,
+                      ObjectIdentifier(object) == engineID else { continue }
+                guard let self else { return }
+                await self.handleConfigurationChange()
+            }
+        }
+
+        return stream
+    }
+
+    /// Captures from the system default input. Called on start and again after
+    /// an engine configuration change. `requestedAt` is set on start only, to log latency.
+    private func configureAndStart(_ audioEngine: AVAudioEngine, requestedAt: Date? = nil) async throws {
         let inputNode = audioEngine.inputNode
 
-        // Assign the selected device to this engine's input AudioUnit
-        // BEFORE reading any format or installing taps (Req 2.1, 2.3).
-        // For selected devices, build an explicit tap format from CoreAudio
-        // since inputNode's cached format may be stale after device switches.
-        // For system-default devices, nil lets AVAudioEngine use its cache.
+        // The physical device we will actually capture from.
+        let captureDeviceID = CoreAudioDevice.defaultInputDeviceID()
         var tapFormat: AVAudioFormat? = nil
-        if let deviceID = selectedDeviceID {
-            var devID = deviceID
-            let status = AudioUnitSetProperty(
-                inputNode.audioUnit!,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &devID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            if status == noErr {
-                Log.audioEngine.debug("Per-engine input device set to \(deviceID)")
-            } else {
-                Log.audioEngine.warning("AudioUnitSetProperty failed (OSStatus: \(status)) for device \(deviceID), falling back to system default")
-                selectedDeviceID = nil
+
+        if let captureDeviceID {
+            let device = CoreAudioDevice(id: captureDeviceID)
+
+            // Bluetooth devices switch from A2DP (44.1/48kHz) to HFP/SCO (16/24kHz)
+            // when the mic is activated. Wait for the rate to settle before querying
+            // the hardware format.
+            let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
+                || device.transportType == kAudioDeviceTransportTypeBluetoothLE
+            if isBluetooth {
+                try await waitForBluetoothHFP(deviceID: captureDeviceID)
+                // Actor reentrancy: stopCapture()/cancelCapture() may have run while we
+                // were waiting. Don't start an engine nobody will stop.
+                guard isCapturing, self.engine === audioEngine else { throw CancellationError() }
             }
 
-            if selectedDeviceID != nil {
-                let device = CoreAudioDevice(id: deviceID)
-
-                // Bluetooth devices switch from A2DP (48kHz) to HFP/SCO
-                // (16/24kHz) when the mic is activated. Wait for the rate
-                // to settle before querying the hardware format.
-                let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
-                    || device.transportType == kAudioDeviceTransportTypeBluetoothLE
-                if isBluetooth {
-                    try await waitForBluetoothHFP(deviceID: deviceID)
-                }
-
-                // Build tap format from the actual hardware rate.
+            // inputNode's cached format may be stale after a device/profile switch, so
+            // build the tap format from the actual hardware rate.
+            if isBluetooth {
                 let rate = device.nominalSampleRate ?? 48000
                 let channels = max(device.inputChannelCount, 1)
                 guard let format = AVAudioFormat(
@@ -215,99 +279,146 @@ actor AudioEngine: AudioCapturing {
                     channels: AVAudioChannelCount(channels),
                     interleaved: false
                 ) else {
-                    isCapturing = false
-                    _ = captureBuffer.finish()
-                    self.captureBuffer = nil
-                    self.engine = nil
                     throw WisprError.audioRecordingFailed("Failed to create tap format at \(rate)Hz \(channels)ch")
                 }
                 tapFormat = format
             }
         }
 
-        let deviceDescription = selectedDeviceID.map { String($0) } ?? "system default"
-        Log.audioEngine.debug("startCapture — device: \(deviceDescription), tapFormat: \(tapFormat?.description ?? "nil (system default)")")
+        Log.audioEngine.debug("startCapture — device: system default, tapFormat: \(tapFormat?.description ?? "nil (system default)")")
 
-        // The converter is created lazily from the first buffer's actual format.
-        nonisolated(unsafe) var converter: AVAudioConverter?
-        nonisolated(unsafe) var sampleRateRatio: Double = 0
-        nonisolated(unsafe) var hasLoggedFirstBuffer = false
-        inputNode.installTap(onBus: 0, bufferSize: 256, format: tapFormat) { buffer, _ in
-            guard buffer.frameLength > 0 else { return }
+        guard let captureBuffer else { throw CancellationError() }
+        installCaptureTap(on: inputNode, format: tapFormat, into: captureBuffer, requestedAt: requestedAt)
 
-            // Lazily create converter from the actual buffer format
-            if converter == nil {
-                let bufferFormat = buffer.format
-                guard bufferFormat.sampleRate > 0, bufferFormat.channelCount > 0 else { return }
-                guard let newConverter = AVAudioConverter(from: bufferFormat, to: targetFormat) else { return }
-                converter = newConverter
-                sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
-                Log.audioEngine.debug("Tap started — hwFormat: \(bufferFormat.sampleRate)Hz \(bufferFormat.channelCount)ch, converter created")
-            }
+        audioEngine.prepare()
 
-            guard let tapConverter = converter else { return }
-
-            let outputFrameCount = AVAudioFrameCount(ceil(Double(buffer.frameLength) * sampleRateRatio))
-            guard let outputBuffer = AVAudioPCMBuffer(
-                pcmFormat: targetFormat,
-                frameCapacity: outputFrameCount
-            ) else { return }
-
-            nonisolated(unsafe) let inputBuffer = buffer
-            nonisolated(unsafe) var inputConsumed = false
-            var conversionError: NSError?
-            let status = tapConverter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-                guard !inputConsumed else {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                inputConsumed = true
-                outStatus.pointee = .haveData
-                return inputBuffer
-            }
-
-            guard status != .error,
-                  let channelData = outputBuffer.floatChannelData?[0],
-                  outputBuffer.frameLength > 0 else { return }
-
-            let bufferCopy = Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
-
-            if !hasLoggedFirstBuffer {
-                hasLoggedFirstBuffer = true
-                let latencyMs = Date().timeIntervalSince(requestedAt) * 1000
-                Log.audioEngine.info("First microphone buffer after \(latencyMs, privacy: .public) ms; input frames: \(buffer.frameLength), output frames: \(outputBuffer.frameLength)")
-            }
-
-            captureBuffer.append(bufferCopy)
-        }
-
-        // Start the engine
         do {
             try audioEngine.start()
-            return stream
         } catch {
             Log.audioEngine.error("engine.start() failed: \(error.localizedDescription)")
-            audioEngine.stop()
-            inputNode.removeTap(onBus: 0)
-            self.engine = nil
-            isCapturing = false
-            _ = captureBuffer.finish()
-            self.captureBuffer = nil
             throw WisprError.audioRecordingFailed("Failed to start audio engine: \(error.localizedDescription)")
         }
     }
-    
+
+    /// Installs the tap that converts hardware buffers to 16kHz mono and appends them
+    /// to the session's buffer synchronously, so a stop can't overtake the last chunk.
+    private func installCaptureTap(on inputNode: AVAudioInputNode, format tapFormat: AVAudioFormat?,
+                                   into captureBuffer: CaptureAudioBuffer, requestedAt: Date?) {
+        let converter = CaptureBufferConverter(targetFormat: targetFormat, requestedAt: requestedAt)
+        inputNode.installTap(onBus: 0, bufferSize: 256, format: tapFormat) { buffer, _ in
+            guard let samples = converter.convert(buffer) else { return }
+            captureBuffer.append(samples)
+        }
+    }
+
+    /// Captures from an explicitly selected device through an input-only AUHAL.
+    /// AVAudioEngine's IO unit follows the system default device, so with a Bluetooth
+    /// headset as default it reverts `setDeviceID` and switches the headset to HFP (#133).
+    private func startDeviceCapture(deviceID: AudioDeviceID, session: Int,
+                                    into captureBuffer: CaptureAudioBuffer, requestedAt: Date) async throws {
+        let device = CoreAudioDevice(id: deviceID)
+        let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
+            || device.transportType == kAudioDeviceTransportTypeBluetoothLE
+        if isBluetooth {
+            try await waitForBluetoothHFP(deviceID: deviceID)
+            // Actor reentrancy: the session may have been stopped while we waited.
+            guard isCapturing, captureSession == session else { throw CancellationError() }
+        }
+
+        let converter = CaptureBufferConverter(targetFormat: targetFormat, requestedAt: requestedAt)
+        let capture = try InputDeviceCapture(deviceID: deviceID) { buffer in
+            guard let samples = converter.convert(buffer) else { return }
+            captureBuffer.append(samples)
+        }
+        try capture.start()
+        deviceCapture = capture
+        watchSelectedDevice(deviceID, session: session)
+        Log.audioEngine.debug("startCapture — device: \(deviceID) via dedicated input unit at \(capture.sampleRate)Hz, \(capture.channelCount)ch")
+    }
+
+    /// Reports a failure if the selected device disappears mid-recording, so the app
+    /// doesn't stay in `.recording` with no audio arriving.
+    private func watchSelectedDevice(_ deviceID: AudioDeviceID, session: Int) {
+        var address = Self.deviceIsAliveAddress
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            Task { await self.selectedDeviceAliveChanged(deviceID, session: session) }
+        }
+        // No dispatch queue: CoreAudio calls the block on a HAL thread, which hops to the actor.
+        let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, nil, block)
+        if status == noErr {
+            deviceAliveListener = (deviceID, block)
+        } else {
+            Log.audioEngine.error("Could not watch device \(deviceID) for disconnection (OSStatus \(status))")
+        }
+    }
+
+    private func selectedDeviceAliveChanged(_ deviceID: AudioDeviceID, session: Int) async {
+        guard isCapturing, captureSession == session, deviceCapture != nil else { return }
+        var address = Self.deviceIsAliveAddress
+        var isAlive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        // A device that is already gone fails the read; treat that as disconnected too.
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &isAlive)
+        guard status != noErr || isAlive == 0 else { return }
+        Log.audioEngine.error("Selected device \(deviceID) disconnected during capture")
+        await onCaptureFailure?(.audioDeviceDisconnected)
+    }
+
+    private func stopWatchingSelectedDevice() {
+        guard let listener = deviceAliveListener else { return }
+        var address = Self.deviceIsAliveAddress
+        AudioObjectRemovePropertyListenerBlock(listener.deviceID, &address, nil, listener.block)
+        deviceAliveListener = nil
+    }
+
+    private static let deviceIsAliveAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+
+    /// Restarts capture after AVAudioEngine stopped itself because the IO unit's
+    /// configuration changed (e.g. Bluetooth A2DP -> HFP). Keeps already-captured audio.
+    private func handleConfigurationChange() async {
+        // Only restart if capture is active and the change actually stopped the engine.
+        guard isCapturing, let audioEngine = engine, !audioEngine.isRunning else { return }
+        await configurationChangeRecovery?.handle()
+    }
+
+    private func restartAfterConfigurationChange(engineID: ObjectIdentifier) async throws {
+        // The session may have ended, or a new one started, since the change was posted.
+        guard isCapturing, let audioEngine = engine, ObjectIdentifier(audioEngine) == engineID else {
+            throw CancellationError()
+        }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        try await configureAndStart(audioEngine)
+    }
+
+    /// Notifies the owner that the capture on `engineID` cannot continue, unless that
+    /// session has already ended or been replaced.
+    private func reportCaptureFailure(_ message: String, engineID: ObjectIdentifier) async {
+        guard isCapturing, let engine, ObjectIdentifier(engine) == engineID else { return }
+        await onCaptureFailure?(.audioRecordingFailed(message))
+    }
+
     /// Stops audio capture and returns the recorded audio samples
     /// - Returns: Array of Float samples suitable for WhisperKit's transcribe(audioArray:)
     func stopCapture() -> [Float] {
-        guard engine != nil, isCapturing else {
+        guard isCapturing else {
             return []
         }
         
-        // Stop delivery before snapshotting. Every completed tap callback has
-        // synchronously appended its samples, including the final audio chunk.
+        // Stop delivery before snapshotting. Stopping the input unit or the engine waits
+        // for an in-flight callback, so every buffer has been appended, including the last.
+        stopWatchingSelectedDevice()
+        deviceCapture?.stop()
+        deviceCapture = nil
         engine?.stop()
         engine?.inputNode.removeTap(onBus: 0)
+        configChangeTask?.cancel()
+        configChangeTask = nil
+        configurationChangeRecovery = nil
         let capturedAudio = captureBuffer?.finish() ?? []
         captureBuffer = nil
         isCapturing = false
@@ -323,7 +434,7 @@ actor AudioEngine: AudioCapturing {
     /// Cancels the current capture session and cleans up resources
     func cancelCapture() {
         Log.audioEngine.debug("cancelCapture — discarding audio buffer")
-        teardownEngine()
+        teardownCapture()
     }
 
     /// Returns an AsyncStream of raw audio chunks (16kHz Float32) from the active capture session.
@@ -373,7 +484,7 @@ actor AudioEngine: AudioCapturing {
         if isCapturing {
             // Stop current capture cleanly
             let wasCapturing = true
-            teardownEngine()
+            teardownCapture()
             
             if wasCapturing {
                 // Switch to default device
@@ -400,16 +511,22 @@ actor AudioEngine: AudioCapturing {
     
     // MARK: - Private Helpers
     
-    private func teardownEngine() {
-        guard let engine else { return }
+    private func teardownCapture() {
+        guard isCapturing || engine != nil || deviceCapture != nil else { return }
         isCapturing = false
-        engine.stop()
-        if captureBuffer != nil {
+        configChangeTask?.cancel()
+        configChangeTask = nil
+        stopWatchingSelectedDevice()
+        deviceCapture?.stop()
+        deviceCapture = nil
+        if let engine {
+            engine.stop()
             engine.inputNode.removeTap(onBus: 0)
-            _ = captureBuffer?.finish()
-            captureBuffer = nil
         }
         self.engine = nil
+        configurationChangeRecovery = nil
+        _ = captureBuffer?.finish()
+        captureBuffer = nil
     }
 
     /// Waits for a Bluetooth device to complete the A2DP → HFP/SCO profile
@@ -453,4 +570,322 @@ actor AudioEngine: AudioCapturing {
         return ids
     }
     
+}
+
+// MARK: - Configuration Change Recovery
+
+/// Restarts capture after the engine stops on a configuration change, at most `limit`
+/// times per session, so a device that keeps reconfiguring ends the session instead of looping.
+actor ConfigurationChangeRecovery {
+    typealias Restart = @Sendable () async throws -> Void
+    typealias ReportFailure = @Sendable (String) async -> Void
+
+    private let limit: Int
+    private let restart: Restart
+    private let reportFailure: ReportFailure
+    private var used = 0
+
+    init(limit: Int, restart: @escaping Restart, reportFailure: @escaping ReportFailure) {
+        self.limit = limit
+        self.restart = restart
+        self.reportFailure = reportFailure
+    }
+
+    /// Restarts capture, or reports a failure once the restarts are used up or a restart fails.
+    func handle() async {
+        guard used < limit else {
+            Log.audioEngine.error("Engine configuration changed again after \(self.used) restarts, giving up")
+            await reportFailure("The microphone keeps changing configuration. Please try again.")
+            return
+        }
+        used += 1
+        Log.audioEngine.warning("Engine configuration changed during capture, restarting (attempt \(self.used))")
+        do {
+            try await restart()
+        } catch is CancellationError {
+            // Capture was stopped while restarting; nothing to report.
+        } catch {
+            Log.audioEngine.error("Restart after configuration change failed: \(error.localizedDescription)")
+            await reportFailure("Recording stopped after the microphone changed: \(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - Buffer Conversion
+
+/// Converts hardware buffers to 16kHz mono Float32 for the ASR engines.
+/// The converter is created lazily from the first buffer's actual format.
+/// Each instance is fed from a single audio thread.
+nonisolated final class CaptureBufferConverter: @unchecked Sendable {
+    private let targetFormat: AVAudioFormat
+    private var converter: AVAudioConverter?
+    private var sampleRateRatio: Double = 0
+    private var hasLoggedFirstBuffer = false
+    private var monoBuffer: AVAudioPCMBuffer?
+    /// When capture was requested, to log the latency of the first buffer.
+    private let requestedAt: Date?
+
+    init(targetFormat: AVAudioFormat, requestedAt: Date? = nil) {
+        self.targetFormat = targetFormat
+        self.requestedAt = requestedAt
+    }
+
+    /// Returns the converted samples, or `nil` if the buffer could not be converted.
+    func convert(_ hardwareBuffer: AVAudioPCMBuffer) -> [Float]? {
+        guard hardwareBuffer.frameLength > 0, let buffer = mixedToMono(hardwareBuffer) else { return nil }
+
+        if converter == nil {
+            let bufferFormat = buffer.format
+            guard bufferFormat.sampleRate > 0, bufferFormat.channelCount > 0,
+                  let newConverter = AVAudioConverter(from: bufferFormat, to: targetFormat) else { return nil }
+            converter = newConverter
+            sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
+            Log.audioEngine.debug("Capture started — hwFormat: \(hardwareBuffer.format.sampleRate)Hz \(hardwareBuffer.format.channelCount)ch, converter created")
+        }
+        guard let converter else { return nil }
+
+        // Round up, plus one frame of headroom: 512 frames at 48kHz give 170.67 samples
+        // at 16kHz, and truncating leaves the fraction in the converter.
+        let outputFrameCount = AVAudioFrameCount((Double(buffer.frameLength) * sampleRateRatio).rounded(.up)) + 1
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputFrameCount) else { return nil }
+
+        // Hand each buffer to the converter once. It may ask for more input than a small
+        // buffer holds; supplying the same buffer again duplicates audio.
+        let consumed = Mutex(false)
+        var conversionError: NSError?
+        // The input block is only called while convert(to:error:withInputFrom:) runs, so it
+        // never escapes; that lets it borrow the noncopyable Mutex. Traps if that is wrong.
+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+            let alreadyGiven = consumed.withLock { value -> Bool in
+                defer { value = true }
+                return value
+            }
+            if alreadyGiven {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        let status = withoutActuallyEscaping(inputBlock) { escapableInputBlock in
+            converter.convert(to: outputBuffer, error: &conversionError, withInputFrom: escapableInputBlock)
+        }
+
+        guard status != .error,
+              let channelData = outputBuffer.floatChannelData?[0],
+              outputBuffer.frameLength > 0 else { return nil }
+
+        if !hasLoggedFirstBuffer {
+            hasLoggedFirstBuffer = true
+            if let requestedAt {
+                let latencyMs = Date().timeIntervalSince(requestedAt) * 1000
+                Log.audioEngine.info("First microphone buffer after \(latencyMs, privacy: .public) ms; input frames: \(buffer.frameLength), output frames: \(outputBuffer.frameLength)")
+            } else {
+                Log.audioEngine.debug("First buffer — inputFrames: \(buffer.frameLength), outputFrames: \(outputBuffer.frameLength)")
+            }
+        }
+        return Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
+    }
+
+    /// Mixes the channels that carry signal into a reused mono buffer. AVAudioConverter's `downmix`
+    /// outputs silence for discrete (more than 2 channel) layouts, so mix here instead.
+    private func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let channelCount = Int(buffer.format.channelCount)
+        guard channelCount > 1 else { return buffer }
+        guard let input = buffer.floatChannelData, !buffer.format.isInterleaved else { return nil }
+
+        let frames = buffer.frameLength
+        if monoBuffer == nil || monoBuffer!.frameCapacity < frames || monoBuffer!.format.sampleRate != buffer.format.sampleRate {
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                             channels: 1, interleaved: false) else { return nil }
+            monoBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frames, 4096))
+        }
+        guard let mono = monoBuffer, let output = mono.floatChannelData?[0] else { return nil }
+
+        // Divide by the channels that carry signal, not all of them: with the voice on
+        // one channel of 8, averaging all 8 would make it about 18 dB quieter.
+        var activeChannels = 0
+        for channel in 0..<channelCount {
+            for frame in 0..<Int(frames) where abs(input[channel][frame]) > 1e-4 {
+                activeChannels += 1
+                break
+            }
+        }
+        let scale = 1 / Float(max(1, activeChannels))
+        for frame in 0..<Int(frames) {
+            var sum: Float = 0
+            for channel in 0..<channelCount { sum += input[channel][frame] }
+            output[frame] = sum * scale
+        }
+        mono.frameLength = frames
+        return mono
+    }
+}
+
+// MARK: - Dedicated Input Unit
+
+/// Captures Float32 audio, all channels, from one device with an input-only AUHAL (Apple TN2091).
+/// Output is disabled and the device is bound with `kAudioOutputUnitProperty_CurrentDevice`,
+/// so the system default devices are never opened or switched to HFP.
+///
+/// `handler` runs on the HAL IO thread. Don't keep the buffer: it is reused.
+nonisolated final class InputDeviceCapture: @unchecked Sendable {
+    typealias BufferHandler = @Sendable (AVAudioPCMBuffer) -> Void
+
+    let sampleRate: Double
+    let channelCount: UInt32
+    private let unit: AudioUnit
+    private let renderBuffer: AVAudioPCMBuffer
+    private let handler: BufferHandler
+    private var isStarted = false
+    private var isDisposed = false
+
+    init(deviceID: AudioDeviceID, handler: @escaping BufferHandler) throws {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw WisprError.audioRecordingFailed("HAL input unit is not available")
+        }
+        var newUnit: AudioUnit?
+        try Self.check(AudioComponentInstanceNew(component, &newUnit), "Creating HAL input unit")
+        guard let unit = newUnit else {
+            throw WisprError.audioRecordingFailed("Creating HAL input unit returned nil")
+        }
+
+        do {
+            // Input on element 1, output on element 0 disabled: capture only.
+            var enable: UInt32 = 1
+            var disable: UInt32 = 0
+            try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+                                                &enable, UInt32(MemoryLayout<UInt32>.size)), "Enabling input")
+            try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                                                &disable, UInt32(MemoryLayout<UInt32>.size)), "Disabling output")
+
+            var device = deviceID
+            try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                                &device, UInt32(MemoryLayout<AudioDeviceID>.size)), "Selecting device \(deviceID)")
+
+            // The device-side format (input scope of element 1) gives the hardware rate and
+            // channel count. AUHAL does not resample input, so the client format keeps both;
+            // CaptureBufferConverter mixes the channels down to mono.
+            var hardwareFormat = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            try Self.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
+                                                &hardwareFormat, &size), "Reading device format")
+            guard hardwareFormat.mSampleRate > 0,
+                  let clientFormat = Self.clientFormat(sampleRate: hardwareFormat.mSampleRate,
+                                                       channelCount: hardwareFormat.mChannelsPerFrame) else {
+                throw WisprError.audioRecordingFailed("Device \(deviceID) reported an invalid format")
+            }
+            try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+                                                clientFormat.streamDescription,
+                                                UInt32(MemoryLayout<AudioStreamBasicDescription>.size)), "Setting client format")
+
+            var maxFrames: UInt32 = 0
+            size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+                                    &maxFrames, &size) != noErr {
+                maxFrames = 0
+            }
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: clientFormat, frameCapacity: max(maxFrames, 4096)) else {
+                throw WisprError.audioRecordingFailed("Could not allocate capture buffer")
+            }
+
+            self.unit = unit
+            self.sampleRate = hardwareFormat.mSampleRate
+            self.channelCount = clientFormat.channelCount
+            self.renderBuffer = buffer
+            self.handler = handler
+        } catch {
+            AudioComponentInstanceDispose(unit)
+            throw error
+        }
+
+        // The callback context is unretained; stop() disposes the unit before self can go away.
+        var callback = AURenderCallbackStruct(
+            inputProc: { refCon, flags, timeStamp, bus, frameCount, _ in
+                Unmanaged<InputDeviceCapture>.fromOpaque(refCon).takeUnretainedValue()
+                    .render(flags: flags, timeStamp: timeStamp, bus: bus, frameCount: frameCount)
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        do {
+            try Self.check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+                                                &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)), "Setting input callback")
+            try Self.check(AudioUnitInitialize(unit), "Initializing HAL input unit")
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    deinit {
+        dispose()
+    }
+
+    func start() throws {
+        guard !isStarted, !isDisposed else { return }
+        try Self.check(AudioOutputUnitStart(unit), "Starting HAL input unit")
+        isStarted = true
+    }
+
+    /// Stops capture and releases the unit. `AudioOutputUnitStop` waits for an in-flight
+    /// callback to finish, so no callback runs after this returns.
+    func stop() {
+        dispose()
+    }
+
+    private func dispose() {
+        guard !isDisposed else { return }
+        isDisposed = true
+        if isStarted {
+            AudioOutputUnitStop(unit)
+            isStarted = false
+        }
+        AudioUnitUninitialize(unit)
+        AudioComponentInstanceDispose(unit)
+    }
+
+    private func render(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+                        timeStamp: UnsafePointer<AudioTimeStamp>,
+                        bus: UInt32,
+                        frameCount: UInt32) -> OSStatus {
+        guard frameCount <= renderBuffer.frameCapacity else { return kAudioUnitErr_TooManyFramesToProcess }
+        renderBuffer.frameLength = frameCount
+        let buffers = UnsafeMutableAudioBufferListPointer(renderBuffer.mutableAudioBufferList)
+        for index in buffers.indices {
+            // AudioUnitRender reads the available size from mDataByteSize.
+            buffers[index].mDataByteSize = frameCount * UInt32(MemoryLayout<Float>.size)
+        }
+        let status = AudioUnitRender(unit, flags, timeStamp, bus, frameCount, renderBuffer.mutableAudioBufferList)
+        guard status == noErr else { return status }
+        handler(renderBuffer)
+        return noErr
+    }
+
+    /// Non-interleaved Float32 at the device's rate and channel count. Formats with more
+    /// than 2 channels need an explicit layout; discrete channels have no speaker positions.
+    static func clientFormat(sampleRate: Double, channelCount: UInt32) -> AVAudioFormat? {
+        let channels = max(channelCount, 1)
+        guard channels > 2 else {
+            return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                 channels: channels, interleaved: false)
+        }
+        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels) else {
+            return nil
+        }
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                             interleaved: false, channelLayout: layout)
+    }
+
+    private static func check(_ status: OSStatus, _ step: String) throws {
+        guard status == noErr else {
+            throw WisprError.audioRecordingFailed("\(step) failed (OSStatus \(status))")
+        }
+    }
 }
