@@ -244,49 +244,12 @@ actor MeetingAudioEngine {
         self.micEngine = audioEngine
         let inputNode = audioEngine.inputNode
 
-        nonisolated(unsafe) var converter: AVAudioConverter?
-        nonisolated(unsafe) var sampleRateRatio: Double = 0
-
+        // Shared with dictation capture: hands each buffer to AVAudioConverter once and
+        // sizes the output so no samples are left behind. Only the tap thread uses it.
+        let converter = CaptureBufferConverter(targetFormat: targetFormat)
         let bridgeContinuation = micBridgeCont
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
-            guard buffer.frameLength > 0 else { return }
-
-            if converter == nil {
-                let bufferFormat = buffer.format
-                guard bufferFormat.sampleRate > 0, bufferFormat.channelCount > 0 else { return }
-                guard let newConverter = AVAudioConverter(from: bufferFormat, to: targetFormat)
-                else { return }
-                converter = newConverter
-                sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
-            }
-
-            guard let tapConverter = converter else { return }
-
-            let outputFrameCount = AVAudioFrameCount(Double(buffer.frameLength) * sampleRateRatio)
-            guard
-                let outputBuffer = AVAudioPCMBuffer(
-                    pcmFormat: targetFormat,
-                    frameCapacity: outputFrameCount
-                )
-            else { return }
-
-            // Safety: inputBuffer is only read synchronously within the converter's input block callback.
-            nonisolated(unsafe) let inputBuffer = buffer
-            var conversionError: NSError?
-            let status = tapConverter.convert(to: outputBuffer, error: &conversionError) {
-                _, outStatus in
-                outStatus.pointee = .haveData
-                return inputBuffer
-            }
-
-            guard status != .error,
-                let channelData = outputBuffer.floatChannelData?[0],
-                outputBuffer.frameLength > 0
-            else { return }
-
-            let samples = Array(
-                UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
-
+            guard let samples = converter.convert(buffer) else { return }
             bridgeContinuation.yield(samples)
         }
 
