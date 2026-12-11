@@ -225,7 +225,8 @@ actor AudioEngine: AudioCapturing {
         } catch {
             // Nothing suspends between choosing the engine and starting it, so a failure
             // with the session still current never leaves another session's engine behind.
-            if captureSession == session { teardownCapture() }
+            // A stop during the Bluetooth wait already cleaned up; keep its engine.
+            if isCapturing, captureSession == session { teardownCapture() }
             throw error
         }
 
@@ -277,7 +278,7 @@ actor AudioEngine: AudioCapturing {
     /// The tap format for the system default input: the hardware rate for a Bluetooth
     /// device, after waiting for its A2DP -> HFP switch, or `nil` for the node's own format.
     private func defaultInputTapFormat() async throws -> AVAudioFormat? {
-        guard let device = CoreAudioDevice.defaultInput, device.isBluetooth else { return nil }
+        guard defaultInputIsBluetooth(), let device = CoreAudioDevice.defaultInput else { return nil }
 
         // Bluetooth devices switch from A2DP (44.1/48kHz) to HFP/SCO (16/24kHz)
         // when the mic is activated. Wait for the rate to settle before querying
@@ -311,10 +312,10 @@ actor AudioEngine: AudioCapturing {
     private func installAndStart(_ audioEngine: AVAudioEngine, tapFormat: AVAudioFormat?, requestedAt: Date? = nil) throws {
         let inputNode = audioEngine.inputNode
         var tapFormat = tapFormat
-        if let format = tapFormat, format.sampleRate != inputNode.inputFormat(forBus: 0).sampleRate {
-            // installTap would raise an NSException, which Swift can't catch. Tap at the
-            // node's own format instead; the converter adapts to whatever arrives.
-            Log.audioEngine.warning("Tap at \(format.sampleRate)Hz does not match the input node at \(inputNode.inputFormat(forBus: 0).sampleRate)Hz, using the node's format")
+        if let format = tapFormat, Self.isStale(audioEngine, tapFormat: format) {
+            // Still mismatched on a new engine, or on the restart path, which keeps its engine.
+            // Tap at the node's own format rather than crash; the converter adapts to it.
+            Log.audioEngine.warning("Tap at \(format.sampleRate, privacy: .public)Hz does not match the input node, using the node's format")
             tapFormat = nil
         }
 
