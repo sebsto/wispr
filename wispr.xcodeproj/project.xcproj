@@ -91,6 +91,7 @@
           "path": "Services",
           "children": [
             { "path": "AudioEngine.swift", "target-membership": [ "WisprApp/compile-sources" ] },
+            { "path": "CaptureEngineReuse.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingAudioEngine.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingDiarizer.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingHistoryStore.swift", "target-membership": [ "WisprApp/compile-sources" ] },

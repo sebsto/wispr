@@ -107,6 +107,23 @@ actor AudioEngine: AudioCapturing {
     nonisolated static let maxConfigurationChangeRestarts = 3
     private var configurationChangeRecovery: ConfigurationChangeRecovery?
     private var onCaptureFailure: (@Sendable (WisprError) async -> Void)?
+    /// Whether the system default input is a Bluetooth headset. Injected so tests
+    /// don't need one.
+    private let defaultInputIsBluetooth: @Sendable () -> Bool
+
+    init(defaultInputIsBluetooth: @escaping @Sendable () -> Bool = { CoreAudioDevice.defaultInput?.isBluetooth ?? false }) {
+        self.defaultInputIsBluetooth = defaultInputIsBluetooth
+    }
+
+    /// Whether a stopped engine is kept for the next press.
+    var hasKeptEngine: Bool { !isCapturing && engine != nil }
+
+    /// Whether a stopped default-input engine may be kept for the next press. A kept engine
+    /// follows the default device, so it would open a Bluetooth headset's mic and hold it in
+    /// HFP (#144), and with a microphone selected nothing would use it.
+    private var mayKeepEngine: Bool {
+        selectedDeviceID == nil && !defaultInputIsBluetooth()
+    }
 
     /// WhisperKit and Parakeet require 16kHz mono Float32 audio.
     /// These parameters are always valid, so the initializer cannot fail.
@@ -124,7 +141,7 @@ actor AudioEngine: AudioCapturing {
     /// - Throws: WisprError if the device cannot be set
     func setInputDevice(_ deviceID: AudioDeviceID?) throws {
         if selectedDeviceID != deviceID, !isCapturing {
-            engine = nil
+            releaseKeptEngine()
         }
         selectedDeviceID = deviceID
     }
@@ -163,14 +180,78 @@ actor AudioEngine: AudioCapturing {
 
     /// Allocate the default input graph ahead of the hotkey without starting
     /// the microphone or collecting idle audio.
+    ///
+    /// Skipped for a Bluetooth default input: preparing opens the headset's mic and
+    /// switches it to HFP, so other sound plays in call quality until Wispr quits (#144).
     func prepareCapture() {
-        guard !isCapturing, engine == nil, selectedDeviceID == nil else { return }
+        guard !isCapturing, engine == nil, mayKeepEngine else { return }
         let prepared = AVAudioEngine()
         _ = prepared.inputNode
         prepared.prepare()
-        engine = prepared
+        replaceEngine(with: prepared)
+        observeConfigurationChanges(of: prepared)
     }
     
+    /// Releases the kept engine if it reconfigured while idle and may no longer be kept,
+    /// because the default input is now Bluetooth. A stopped engine follows the default device, so it opens the headset's mic
+    /// and holds it in HFP until the next dictation (#144). Called on the engine's own
+    /// configuration change: releasing it before it finishes reacting, a few ms after the
+    /// switch, leaves the headset in HFP until Wispr quits.
+    private func releaseKeptEngineIfNotAllowed() {
+        guard !isCapturing, engine != nil, !mayKeepEngine else { return }
+        Log.audioEngine.info("Default input switched to Bluetooth, releasing the kept engine")
+        releaseKeptEngine()
+    }
+
+    /// Posts the configuration change a kept engine posts after following a new default
+    /// input, so tests can drive the idle release without switching devices.
+    func postKeptEngineConfigurationChange() {
+        guard !isCapturing, let engine else { return }
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+    }
+
+    private func releaseKeptEngine() {
+        replaceEngine(with: nil)
+    }
+
+    /// Replaces the engine and ends the old engine's configuration-change observer.
+    ///
+    /// The old engine stays alive until that observer has finished: an engine posts a
+    /// configuration change while it deallocates, and a NotificationCenter sequence still
+    /// holding that notification crashes when it releases it.
+    private func replaceEngine(with newEngine: AVAudioEngine?) {
+        if let engine, engine === newEngine { return }
+        let observer = configChangeTask
+        observer?.cancel()
+        configChangeTask = nil
+        if let oldEngine = engine {
+            let retained = RetainedEngine(oldEngine)
+            Task {
+                await observer?.value
+                withExtendedLifetime(retained) {}
+            }
+        }
+        engine = newEngine
+    }
+
+    /// Handles `AVAudioEngineConfigurationChange` for `audioEngine`, while capturing or kept.
+    /// MeetingAudioEngine posts its own notifications; ignore those.
+    ///
+    /// Subscribes to this engine only: other engines post a notification as they deallocate,
+    /// and a sequence that buffered one would crash releasing it (see `replaceEngine`).
+    private func observeConfigurationChanges(of audioEngine: AVAudioEngine) {
+        let engineID = ObjectIdentifier(audioEngine)
+        let changes = NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange,
+                                                               object: audioEngine)
+        configChangeTask?.cancel()
+        configChangeTask = Task { [weak self] in
+            for await _ in changes {
+                guard let self else { return }
+                await self.handleConfigurationChange(engineID: engineID)
+            }
+        }
+    }
+
     /// Starts audio capture and returns a stream of audio levels
     /// - Returns: AsyncStream of Float values representing audio levels (0.0 to 1.0)
     /// - Throws: WisprError if capture cannot be started
@@ -206,8 +287,17 @@ actor AudioEngine: AudioCapturing {
             }
         }
 
-        let audioEngine = engine ?? AVAudioEngine()
-        self.engine = audioEngine
+        let audioEngine: AVAudioEngine
+        do {
+            audioEngine = try await startDefaultCapture(session: session, requestedAt: requestedAt)
+        } catch {
+            // Nothing suspends between choosing the engine and starting it, so a failure
+            // with the session still current never leaves another session's engine behind.
+            // A stop during the Bluetooth wait already cleaned up; keep its engine.
+            if isCapturing, captureSession == session { teardownCapture() }
+            throw error
+        }
+
         let engineID = ObjectIdentifier(audioEngine)
         configurationChangeRecovery = ConfigurationChangeRecovery(
             limit: Self.maxConfigurationChangeRestarts,
@@ -215,74 +305,77 @@ actor AudioEngine: AudioCapturing {
             reportFailure: { [weak self] in await self?.reportCaptureFailure($0, engineID: engineID) }
         )
 
-        do {
-            try await configureAndStart(audioEngine, requestedAt: requestedAt)
-        } catch {
-            if self.engine === audioEngine {
-                teardownCapture()
-            } else {
-                // Stopped while we were suspended; don't leave the orphaned engine running.
-                audioEngine.stop()
-                audioEngine.inputNode.removeTap(onBus: 0)
-            }
-            throw error
-        }
-
         // Bluetooth headsets switch A2DP -> HFP when the mic opens. AVAudioEngine then
         // stops and posts AVAudioEngineConfigurationChange, so restart capture.
-        // MeetingAudioEngine posts its own notifications; ignore those.
-        configChangeTask?.cancel()
-        configChangeTask = Task { [weak self] in
-            for await notification in NotificationCenter.default.notifications(named: .AVAudioEngineConfigurationChange) {
-                guard let object = notification.object as AnyObject?,
-                      ObjectIdentifier(object) == engineID else { continue }
-                guard let self else { return }
-                await self.handleConfigurationChange()
-            }
-        }
+        observeConfigurationChanges(of: audioEngine)
 
         return stream
     }
 
-    /// Captures from the system default input. Called on start and again after
-    /// an engine configuration change. `requestedAt` is set on start only, to log latency.
-    private func configureAndStart(_ audioEngine: AVAudioEngine, requestedAt: Date? = nil) async throws {
+    /// Starts capture from the system default input on the kept engine, or on a new one
+    /// when the kept graph no longer matches the device (#144). Returns the running engine.
+    private func startDefaultCapture(session: Int, requestedAt: Date) async throws -> AVAudioEngine {
+        let tapFormat = try await defaultInputTapFormat()
+        // Actor reentrancy: stopCapture()/cancelCapture() may have run while we were
+        // waiting. Don't start an engine nobody will stop.
+        guard isCapturing, captureSession == session else { throw CancellationError() }
+
+        let audioEngine: AVAudioEngine
+        if let kept = engine, !Self.isStale(kept, tapFormat: tapFormat) {
+            audioEngine = kept
+        } else {
+            if engine != nil {
+                Log.audioEngine.info("Kept engine no longer matches the default input, using a new one")
+            }
+            audioEngine = AVAudioEngine()
+        }
+        replaceEngine(with: audioEngine)
+        try installAndStart(audioEngine, tapFormat: tapFormat, requestedAt: requestedAt)
+        return audioEngine
+    }
+
+    /// The tap format for the system default input: the hardware rate for a Bluetooth
+    /// device, after waiting for its A2DP -> HFP switch, or `nil` for the node's own format.
+    private func defaultInputTapFormat() async throws -> AVAudioFormat? {
+        guard defaultInputIsBluetooth(), let device = CoreAudioDevice.defaultInput else { return nil }
+
+        // Bluetooth devices switch from A2DP (44.1/48kHz) to HFP/SCO (16/24kHz)
+        // when the mic is activated. Wait for the rate to settle before querying
+        // the hardware format.
+        try await waitForBluetoothHFP(deviceID: device.id)
+
+        // inputNode's cached format may be stale after a device/profile switch, so
+        // build the tap format from the actual hardware rate.
+        let rate = device.nominalSampleRate ?? 48000
+        let channels = max(device.inputChannelCount, 1)
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: rate,
+            channels: AVAudioChannelCount(channels),
+            interleaved: false
+        ) else {
+            throw WisprError.audioRecordingFailed("Failed to create tap format at \(rate)Hz \(channels)ch")
+        }
+        return format
+    }
+
+    private static func isStale(_ audioEngine: AVAudioEngine, tapFormat: AVAudioFormat?) -> Bool {
         let inputNode = audioEngine.inputNode
+        return CaptureEngineReuse.needsNewEngine(nodeInput: inputNode.inputFormat(forBus: 0),
+                                                 nodeOutput: inputNode.outputFormat(forBus: 0),
+                                                 tap: tapFormat)
+    }
 
-        // The physical device we will actually capture from.
-        let captureDeviceID = CoreAudioDevice.defaultInputDeviceID()
-        var tapFormat: AVAudioFormat? = nil
-
-        if let captureDeviceID {
-            let device = CoreAudioDevice(id: captureDeviceID)
-
-            // Bluetooth devices switch from A2DP (44.1/48kHz) to HFP/SCO (16/24kHz)
-            // when the mic is activated. Wait for the rate to settle before querying
-            // the hardware format.
-            let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
-                || device.transportType == kAudioDeviceTransportTypeBluetoothLE
-            if isBluetooth {
-                try await waitForBluetoothHFP(deviceID: captureDeviceID)
-                // Actor reentrancy: stopCapture()/cancelCapture() may have run while we
-                // were waiting. Don't start an engine nobody will stop.
-                guard isCapturing, self.engine === audioEngine else { throw CancellationError() }
-            }
-
-            // inputNode's cached format may be stale after a device/profile switch, so
-            // build the tap format from the actual hardware rate.
-            if isBluetooth {
-                let rate = device.nominalSampleRate ?? 48000
-                let channels = max(device.inputChannelCount, 1)
-                guard let format = AVAudioFormat(
-                    commonFormat: .pcmFormatFloat32,
-                    sampleRate: rate,
-                    channels: AVAudioChannelCount(channels),
-                    interleaved: false
-                ) else {
-                    throw WisprError.audioRecordingFailed("Failed to create tap format at \(rate)Hz \(channels)ch")
-                }
-                tapFormat = format
-            }
+    /// Installs the capture tap and starts `audioEngine`. `requestedAt` is set on start
+    /// only, to log latency.
+    private func installAndStart(_ audioEngine: AVAudioEngine, tapFormat: AVAudioFormat?, requestedAt: Date? = nil) throws {
+        let inputNode = audioEngine.inputNode
+        var tapFormat = tapFormat
+        if let format = tapFormat, Self.isStale(audioEngine, tapFormat: format) {
+            // Still mismatched on a new engine, or on the restart path, which keeps its engine.
+            // Tap at the node's own format rather than crash; the converter adapts to it.
+            Log.audioEngine.warning("Tap at \(format.sampleRate, privacy: .public)Hz does not match the input node, using the node's format")
+            tapFormat = nil
         }
 
         Log.audioEngine.debug("startCapture — device: system default, tapFormat: \(tapFormat?.description ?? "nil (system default)")")
@@ -316,10 +409,7 @@ actor AudioEngine: AudioCapturing {
     /// headset as default it reverts `setDeviceID` and switches the headset to HFP (#133).
     private func startDeviceCapture(deviceID: AudioDeviceID, session: Int,
                                     into captureBuffer: CaptureAudioBuffer, requestedAt: Date) async throws {
-        let device = CoreAudioDevice(id: deviceID)
-        let isBluetooth = device.transportType == kAudioDeviceTransportTypeBluetooth
-            || device.transportType == kAudioDeviceTransportTypeBluetoothLE
-        if isBluetooth {
+        if CoreAudioDevice(id: deviceID).isBluetooth {
             try await waitForBluetoothHFP(deviceID: deviceID)
             // Actor reentrancy: the session may have been stopped while we waited.
             guard isCapturing, captureSession == session else { throw CancellationError() }
@@ -380,9 +470,15 @@ actor AudioEngine: AudioCapturing {
 
     /// Restarts capture after AVAudioEngine stopped itself because the IO unit's
     /// configuration changed (e.g. Bluetooth A2DP -> HFP). Keeps already-captured audio.
-    private func handleConfigurationChange() async {
-        // Only restart if capture is active and the change actually stopped the engine.
-        guard isCapturing, let audioEngine = engine, !audioEngine.isRunning else { return }
+    private func handleConfigurationChange(engineID: ObjectIdentifier) async {
+        // A cancelled observer may still deliver a change for an engine that was replaced.
+        guard let audioEngine = engine, ObjectIdentifier(audioEngine) == engineID else { return }
+        guard isCapturing else {
+            releaseKeptEngineIfNotAllowed()
+            return
+        }
+        // Only restart if the change actually stopped the engine.
+        guard !audioEngine.isRunning else { return }
         await configurationChangeRecovery?.handle()
     }
 
@@ -392,7 +488,10 @@ actor AudioEngine: AudioCapturing {
             throw CancellationError()
         }
         audioEngine.inputNode.removeTap(onBus: 0)
-        try await configureAndStart(audioEngine)
+        let tapFormat = try await defaultInputTapFormat()
+        // Stopped, or replaced by a new session, while waiting for the headset.
+        guard isCapturing, self.engine === audioEngine else { throw CancellationError() }
+        try installAndStart(audioEngine, tapFormat: tapFormat)
     }
 
     /// Notifies the owner that the capture on `engineID` cannot continue, unless that
@@ -416,8 +515,6 @@ actor AudioEngine: AudioCapturing {
         deviceCapture = nil
         engine?.stop()
         engine?.inputNode.removeTap(onBus: 0)
-        configChangeTask?.cancel()
-        configChangeTask = nil
         configurationChangeRecovery = nil
         let capturedAudio = captureBuffer?.finish() ?? []
         captureBuffer = nil
@@ -427,7 +524,14 @@ actor AudioEngine: AudioCapturing {
         let duration = Double(sampleCount) / 16000.0
         Log.audioEngine.info("stopCapture: \(sampleCount, privacy: .public) samples, \(duration, privacy: .public) seconds")
         
-        // Retain the stopped graph for the next press; no microphone runs idle.
+        // Retain the stopped graph for the next press; no microphone runs idle. A Bluetooth
+        // headset stays in HFP while an engine holds it, so release it then (#144). Checked
+        // at stop, not only at launch, because the user may have switched to the headset since.
+        // The configuration-change observer stays on a kept engine, to release it if the
+        // user later switches the default input to a headset. Without an engine, it ends.
+        if engine == nil || !mayKeepEngine {
+            releaseKeptEngine()
+        }
         return capturedAudio
     }
     
@@ -514,8 +618,6 @@ actor AudioEngine: AudioCapturing {
     private func teardownCapture() {
         guard isCapturing || engine != nil || deviceCapture != nil else { return }
         isCapturing = false
-        configChangeTask?.cancel()
-        configChangeTask = nil
         stopWatchingSelectedDevice()
         deviceCapture?.stop()
         deviceCapture = nil
@@ -523,7 +625,7 @@ actor AudioEngine: AudioCapturing {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
-        self.engine = nil
+        replaceEngine(with: nil)
         configurationChangeRecovery = nil
         _ = captureBuffer?.finish()
         captureBuffer = nil
@@ -570,6 +672,13 @@ actor AudioEngine: AudioCapturing {
         return ids
     }
     
+}
+
+/// Keeps a replaced engine alive across a task until its observer has ended.
+/// Sendable because the engine is only retained, never accessed.
+nonisolated private final class RetainedEngine: @unchecked Sendable {
+    private let engine: AVAudioEngine
+    init(_ engine: AVAudioEngine) { self.engine = engine }
 }
 
 // MARK: - Configuration Change Recovery
