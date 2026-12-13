@@ -758,10 +758,6 @@ final class StateManager {
             Log.stateManager.debug("loadActiveModel — loading '\(modelName)'")
             try await whisperService.loadModel(modelName)
             Log.stateManager.debug("loadActiveModel — '\(modelName)' loaded successfully")
-            if permissionManager.microphoneStatus == .authorized,
-               settingsStore.selectedAudioDeviceUID == nil {
-                await audioEngine.prepareCapture()
-            }
             markAsReady()
         } catch {
             Log.stateManager.error("loadActiveModel — failed to load '\(modelName)': \(error.localizedDescription)")
