@@ -203,12 +203,14 @@ actor AudioEngine: AudioCapturing {
         releaseKeptEngine()
     }
 
+    #if DEBUG
     /// Posts the configuration change a kept engine posts after following a new default
     /// input, so tests can drive the idle release without switching devices.
     func postKeptEngineConfigurationChange() {
         guard !isCapturing, let engine else { return }
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
     }
+    #endif
 
     private func releaseKeptEngine() {
         replaceEngine(with: nil)
