@@ -123,6 +123,22 @@ public nonisolated enum ModelPaths {
             .appendingPathComponent(repoId, isDirectory: true)
     }
 
+    /// Voxtral Realtime download root: `<base>/models/voxtral-realtime/`.
+    ///
+    /// The Hub client lays files out as `<root>/models/<org>/<repo>/`, which
+    /// `voxtralRealtime(repoId:)` mirrors so downloads are found again.
+    public static var voxtralRealtimeRoot: URL {
+        models.appendingPathComponent("voxtral-realtime", isDirectory: true)
+    }
+
+    /// Directory holding one Voxtral Realtime Hugging Face repo, for example
+    /// `<base>/models/voxtral-realtime/models/mlx-community/Voxtral-Mini-4B-Realtime-2602-4bit/`.
+    public static func voxtralRealtime(repoId: String) -> URL {
+        voxtralRealtimeRoot
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent(repoId, isDirectory: true)
+    }
+
     /// Sortformer streaming diarizer model cache: `<base>/models/sortformer/`
     public static var sortformer: URL {
         models.appendingPathComponent("sortformer", isDirectory: true)

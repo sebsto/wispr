@@ -91,6 +91,7 @@
           "path": "Services",
           "children": [
             { "path": "AudioEngine.swift", "target-membership": [ "WisprApp/compile-sources" ] },
+            { "path": "CaptureEngineReuse.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingAudioEngine.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingDiarizer.swift", "target-membership": [ "WisprApp/compile-sources" ] },
             { "path": "MeetingHistoryStore.swift", "target-membership": [ "WisprApp/compile-sources" ] },
@@ -225,6 +226,9 @@
             { "path": "Qwen3ASRService.swift", "target-membership": [ "WisprCore/compile-sources" ] },
             { "path": "ProgressUpdate.swift", "target-membership": [ "WisprCore/compile-sources" ] },
             { "path": "TranscriptionEngine.swift", "target-membership": [ "WisprCore/compile-sources" ] },
+            { "path": "VoxtralRealtimeFrontend.swift", "target-membership": [ "WisprCore/compile-sources" ] },
+            { "path": "VoxtralRealtimeModel.swift", "target-membership": [ "WisprCore/compile-sources" ] },
+            { "path": "VoxtralRealtimeService.swift", "target-membership": [ "WisprCore/compile-sources" ] },
             { "path": "WhisperService.swift", "target-membership": [ "WisprCore/compile-sources" ] },
           ],
         }, {
@@ -288,6 +292,10 @@
           "product-name": "Qwen3ASR",
           "build-phase": { "build-phase": "frameworks" },
         }, {
+          "package": "speech-swift",
+          "product-name": "AudioCommon",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "package": "mlx-swift",
           "product-name": "MLX",
           "build-phase": { "build-phase": "frameworks" },
@@ -333,6 +341,10 @@
         }, {
           "package": "speech-swift",
           "product-name": "Qwen3ASR",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "speech-swift",
+          "product-name": "AudioCommon",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "package": "mlx-swift",
@@ -405,6 +417,10 @@
         }, {
           "package": "speech-swift",
           "product-name": "Qwen3ASR",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "package": "speech-swift",
+          "product-name": "AudioCommon",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "package": "mlx-swift",

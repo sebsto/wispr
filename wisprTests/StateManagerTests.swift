@@ -27,6 +27,7 @@ private actor DelayedCaptureEngine: AudioCapturing {
 
     func setInputDevice(_ deviceID: AudioDeviceID?) {}
     func deviceIDForUID(_ uid: String) -> AudioDeviceID? { nil }
+    func prepareCapture() {}
     func setOnCaptureFailure(_ handler: (@Sendable (WisprError) async -> Void)?) {}
     var captureStream: AsyncStream<[Float]> { AsyncStream { $0.finish() } }
 

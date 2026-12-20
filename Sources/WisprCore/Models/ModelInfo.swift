@@ -12,6 +12,7 @@ public nonisolated enum ModelProvider: String, Sendable, Equatable, Hashable, Ca
     case whisper = "OpenAI Whisper"
     case nvidiaParakeet = "NVIDIA Parakeet"
     case alibabaQwen = "Alibaba Qwen"
+    case mistralVoxtral = "Mistral Voxtral"
 }
 
 /// Information about a transcription model
@@ -27,6 +28,7 @@ public nonisolated struct ModelInfo: Identifiable, Sendable, Equatable {
     public var provider: ModelProvider {
         if id.hasPrefix("parakeet") { return .nvidiaParakeet }
         if id.hasPrefix("qwen3-asr") { return .alibabaQwen }
+        if id.hasPrefix("voxtral") { return .mistralVoxtral }
         return .whisper
     }
 
@@ -55,6 +57,8 @@ public nonisolated struct ModelInfo: Identifiable, Sendable, Equatable {
         // Qwen3-ASR
         public static let qwen3ASR06B = "qwen3-asr-0.6b"
         public static let qwen3ASR17B = "qwen3-asr-1.7b"
+        // Voxtral
+        public static let voxtralRealtime4B = "voxtral-mini-4b-realtime"
     }
 
     // MARK: - Aliases
