@@ -131,19 +131,19 @@ struct Qwen3ASRServiceTests {
 
     @Test("empty audio gives no chunks")
     func chunksEmpty() {
-        #expect(Qwen3ASRService.chunkRanges(for: []).isEmpty)
+        #expect(TranscriptionAudio.chunkRanges(for: [], maxChunkSamples: Qwen3ASRService.maxChunkSamples, sampleRate: Qwen3ASRService.sampleRate).isEmpty)
     }
 
     @Test("audio within one window stays whole")
     func chunksShort() {
         let samples = [Float](repeating: 0.1, count: Qwen3ASRService.maxChunkSamples)
-        #expect(Qwen3ASRService.chunkRanges(for: samples) == [0..<samples.count])
+        #expect(TranscriptionAudio.chunkRanges(for: samples, maxChunkSamples: Qwen3ASRService.maxChunkSamples, sampleRate: Qwen3ASRService.sampleRate) == [0..<samples.count])
     }
 
     @Test("long audio is split into contiguous windows no longer than the maximum")
     func chunksLong() {
         let samples = [Float](repeating: 0.1, count: 100 * Qwen3ASRService.sampleRate)
-        let ranges = Qwen3ASRService.chunkRanges(for: samples)
+        let ranges = TranscriptionAudio.chunkRanges(for: samples, maxChunkSamples: Qwen3ASRService.maxChunkSamples, sampleRate: Qwen3ASRService.sampleRate)
 
         #expect(ranges.count >= 4)
         #expect(ranges.first?.lowerBound == 0)
@@ -161,7 +161,7 @@ struct Qwen3ASRServiceTests {
         // A 100 ms pause at 27.0 s, inside the last 4 s of the first window.
         for i in (27 * rate)..<(27 * rate + rate / 10) { samples[i] = 0 }
 
-        let first = Qwen3ASRService.chunkRanges(for: samples)[0]
+        let first = TranscriptionAudio.chunkRanges(for: samples, maxChunkSamples: Qwen3ASRService.maxChunkSamples, sampleRate: Qwen3ASRService.sampleRate)[0]
         #expect(abs(first.upperBound - (27 * rate + rate / 20)) <= rate / 10)
     }
 }
