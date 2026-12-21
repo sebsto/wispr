@@ -31,6 +31,7 @@ Wispr runs entirely on-device — your audio never leaves your Mac.
 | Realtime 120M | Parakeet | ~150 MB | Yes | English | Low-latency with end-of-utterance detection |
 | Qwen3-ASR 0.6B | Qwen | ~710 MB | No | 52 | Fast, multilingual |
 | Qwen3-ASR 1.7B | Qwen | ~2.5 GB | No | 52 | Higher accuracy, multilingual |
+| Voxtral Realtime 4B | Voxtral | ~3.1 GB | No | 13 | Accurate multilingual, large and slower |
 
 Qwen3-ASR weights are the MLX conversions published by [aufklarer](https://huggingface.co/aufklarer) on Hugging Face.
 
@@ -106,7 +107,7 @@ Note that Full Disk Access applies to every command run in that terminal, not ju
 | UI | `wispr/UI/` | SwiftUI views — menu bar, recording overlay, settings, onboarding |
 | Utilities | `wispr/Utilities/` | Logging, theming, SF Symbols, preview helpers |
 
-The app uses a `CompositeTranscriptionEngine` that routes to the correct backend (WhisperService, ParakeetService or Qwen3ASRService) based on the selected model. Both engines conform to a shared `TranscriptionEngine` protocol, so switching between them is seamless.
+The app uses a `CompositeTranscriptionEngine` that routes to the correct backend (WhisperService, ParakeetService, Qwen3ASRService or VoxtralRealtimeService) based on the selected model. Both engines conform to a shared `TranscriptionEngine` protocol, so switching between them is seamless.
 
 ## License
 

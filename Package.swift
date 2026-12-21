@@ -32,6 +32,8 @@ let package = Package(
                 "WhisperKit",
                 "FluidAudio",
                 .product(name: "Qwen3ASR", package: "speech-swift"),
+                // Hugging Face downloads for the Voxtral engine.
+                .product(name: "AudioCommon", package: "speech-swift"),
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Sources/WisprCore",
