@@ -233,6 +233,15 @@ struct WisprCLI: AsyncParsableCommand {
 
         try await ModelDownloader(style: style, output: progressOutput, quiet: quiet)
             .download(target, using: engine)
+
+        // macOS creates Wispr.app's container when the app first launches.
+        // Until then the model is stored outside it, where the app does not look.
+        if !quiet, !ModelPaths.base.path.contains("/Library/Containers/") {
+            printStderr(
+                "Note: Wispr.app has not been launched yet, so it cannot see this model. "
+                    + "Models are stored in \(ModelPaths.base.path). Launch Wispr.app once, then run this command again."
+            )
+        }
     }
 
     /// Explicit `--progress` wins; otherwise `WISPR_PROGRESS`; otherwise auto.
