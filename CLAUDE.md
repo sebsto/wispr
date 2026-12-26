@@ -44,7 +44,8 @@ Four-layer structure under `wispr/`:
 | `WhisperService` | `actor` | WhisperKit integration, batch transcription |
 | `ParakeetService` | `actor` | FluidAudio integration, streaming + EOU detection |
 | `Qwen3ASRService` | `actor` | speech-swift Qwen3-ASR (MLX), batch transcription |
-| `CompositeTranscriptionEngine` | `actor` | Routes to Whisper/Parakeet/Qwen3-ASR based on active model |
+| `VoxtralRealtimeService` | `actor` | Voxtral Realtime 4B (MLX), chunked batch transcription |
+| `CompositeTranscriptionEngine` | `actor` | Routes to Whisper/Parakeet/Qwen3-ASR/Voxtral based on active model |
 | `TextInsertionService` | `@MainActor` | Accessibility API insertion + clipboard fallback |
 | `HotkeyMonitor` | `@MainActor @Observable` | Carbon hotkeys + CGEventTap for Fn key |
 | `SettingsStore` | `@MainActor @Observable` | UserDefaults-backed persistent settings |

@@ -16,6 +16,45 @@ nonisolated enum TranscriptionAudio {
         guard samples.count < 8000 else { return samples }
         return samples + [Float](repeating: 0, count: 8000 - samples.count)
     }
+
+    /// Splits `samples` into windows of at most `maxChunkSamples`, for
+    /// engines that take a bounded amount of audio per call.
+    ///
+    /// Each cut lands on the quietest 100 ms frame in the last 4 s of its
+    /// window, so words are less likely to be split in half.
+    static func chunkRanges(
+        for samples: [Float], maxChunkSamples: Int, sampleRate: Int
+    ) -> [Range<Int>] {
+        let total = samples.count
+        guard total > maxChunkSamples else { return total > 0 ? [0..<total] : [] }
+
+        let frame = sampleRate / 10
+        let searchSpan = 4 * sampleRate
+        var ranges: [Range<Int>] = []
+        var start = 0
+
+        while total - start > maxChunkSamples {
+            let windowEnd = start + maxChunkSamples
+            var bestCut = windowEnd
+            var bestEnergy = Float.greatestFiniteMagnitude
+            var frameStart = windowEnd - searchSpan
+            while frameStart + frame <= windowEnd {
+                var energy: Float = 0
+                for i in frameStart..<(frameStart + frame) {
+                    energy += samples[i] * samples[i]
+                }
+                if energy < bestEnergy {
+                    bestEnergy = energy
+                    bestCut = frameStart + frame / 2
+                }
+                frameStart += frame
+            }
+            ranges.append(start..<bestCut)
+            start = bestCut
+        }
+        ranges.append(start..<total)
+        return ranges
+    }
 }
 
 /// Abstract interface for any on-device speech-to-text engine.

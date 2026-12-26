@@ -176,4 +176,7 @@ enum SFSymbols {
 
     /// Icon representing the Alibaba Qwen provider.
     static let providerQwen = "sparkles"
+
+    /// Icon representing the Mistral Voxtral provider.
+    static let providerVoxtral = "wind"
 }

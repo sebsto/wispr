@@ -155,42 +155,6 @@ public actor Qwen3ASRService {
         return name
     }
 
-    /// Splits `samples` into windows of at most `maxChunkSamples`.
-    ///
-    /// Each cut lands on the quietest 100 ms frame in the last 4 s of its
-    /// window, so words are less likely to be split in half.
-    nonisolated static func chunkRanges(for samples: [Float]) -> [Range<Int>] {
-        let total = samples.count
-        guard total > maxChunkSamples else { return total > 0 ? [0..<total] : [] }
-
-        let frame = sampleRate / 10
-        let searchSpan = 4 * sampleRate
-        var ranges: [Range<Int>] = []
-        var start = 0
-
-        while total - start > maxChunkSamples {
-            let windowEnd = start + maxChunkSamples
-            var bestCut = windowEnd
-            var bestEnergy = Float.greatestFiniteMagnitude
-            var frameStart = windowEnd - searchSpan
-            while frameStart + frame <= windowEnd {
-                var energy: Float = 0
-                for i in frameStart..<(frameStart + frame) {
-                    energy += samples[i] * samples[i]
-                }
-                if energy < bestEnergy {
-                    bestEnergy = energy
-                    bestCut = frameStart + frame / 2
-                }
-                frameStart += frame
-            }
-            ranges.append(start..<bestCut)
-            start = bestCut
-        }
-        ranges.append(start..<total)
-        return ranges
-    }
-
     /// Strips the "language XX" prefix and the `<asr_text>` tag auto-detection
     /// can leave in the output.
     nonisolated static func cleanedText(_ raw: String) -> String {
@@ -443,7 +407,9 @@ extension Qwen3ASRService: TranscriptionEngine {
         let totalSeconds = Double(audioSamples.count) / Double(Self.sampleRate)
         var pieces: [String] = []
 
-        for range in Self.chunkRanges(for: audioSamples) {
+        let ranges = TranscriptionAudio.chunkRanges(
+            for: audioSamples, maxChunkSamples: Self.maxChunkSamples, sampleRate: Self.sampleRate)
+        for range in ranges {
             try Task.checkCancellation()
             let raw = try await runner.transcribe(
                 Array(audioSamples[range]),

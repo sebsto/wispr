@@ -18,6 +18,7 @@ extension ModelProvider {
         case .whisper: SFSymbols.providerWhisper
         case .nvidiaParakeet: SFSymbols.providerParakeet
         case .alibabaQwen: SFSymbols.providerQwen
+        case .mistralVoxtral: SFSymbols.providerVoxtral
         }
     }
 
@@ -26,6 +27,7 @@ extension ModelProvider {
         case .whisper: .blue
         case .nvidiaParakeet: .green
         case .alibabaQwen: .orange
+        case .mistralVoxtral: .red
         }
     }
 }

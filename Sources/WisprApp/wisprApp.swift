@@ -76,6 +76,7 @@ final class WisprAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         WhisperService(),
         ParakeetService(),
         Qwen3ASRService(),
+        VoxtralRealtimeService(),
     ])
 
     /// Text insertion via Accessibility API / clipboard fallback.
