@@ -76,12 +76,40 @@ wispr-cli podcast.mp3 --output transcript.txt --verbose
 wispr-cli --list-models
 ```
 
-Supported formats: MP3, WAV, M4A, FLAC, AAC, MP4, MOV. Models are downloaded by the
-GUI app, so launch Wispr.app and download at least one model first.
+Supported formats: MP3, WAV, M4A, FLAC, AAC, MP4, MOV.
+
+### Downloading models
+
+Models downloaded in Wispr.app are shared with the CLI. The CLI can also download
+them itself:
+
+```bash
+wispr-cli --download            # list the models you can download
+wispr-cli --download large-v3   # download one, with progress on stderr
+```
+
+### Headless Macs
+
+The CLI runs without a screen, for example on a cloud Mac over SSH. Wispr.app must be
+installed, because the CLI lives inside it, but it never has to be opened:
+
+```bash
+brew tap sebsto/macos && brew trust sebsto/macos
+brew install wispr
+ln -s /Applications/Wispr.app/Contents/Resources/bin/WisprCLI /usr/local/bin/wispr-cli
+
+wispr-cli --download large-v3
+wispr-cli meeting.m4a --model large-v3 --output meeting.txt --quiet
+```
+
+Always pass `--model`. Without it, the CLI uses the model selected in Wispr.app, and
+there is none until the app has run. Transcribing a file needs no microphone or
+Accessibility permission. When Wispr.app has never run, models are stored in
+`~/Library/Application Support/wispr`, which needs no Full Disk Access.
 
 ### Full Disk Access is required
 
-The CLI reads models from the GUI app's sandbox container, which macOS protects as
+Once Wispr.app has run, the CLI reads models from the GUI app's sandbox container, which macOS protects as
 app-private data. Without Full Disk Access it cannot list them and will tell you so.
 To grant it:
 
