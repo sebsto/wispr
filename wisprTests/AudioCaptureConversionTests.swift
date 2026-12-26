@@ -102,6 +102,29 @@ struct CaptureBufferConverterTests {
         #expect(peak > 0.05, "Channel \(voice + 1) of \(channels) should reach the output, peak was \(peak)")
     }
 
+    @Test("Multi-channel audio at 44.1 kHz converts without reading overwritten input")
+    func multiChannelRampHasNoBackwardJumps() throws {
+        let channels = 4
+        let chunk = 4410
+        let format = try #require(InputDeviceCapture.clientFormat(sampleRate: 44100, channelCount: UInt32(channels)))
+        let converter = CaptureBufferConverter(targetFormat: asrFormat)
+        let step = Float(0.9) / 44100
+        var output: [Float] = []
+        // The same rising ramp on every channel, so the mono mix is that ramp.
+        for index in stride(from: 0, to: 44100, by: chunk) {
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunk))!
+            buffer.frameLength = AVAudioFrameCount(chunk)
+            let data = buffer.floatChannelData!
+            for channel in 0..<channels {
+                for i in 0..<chunk { data[channel][i] = Float(index + i + 1) * step }
+            }
+            output.append(contentsOf: converter.convert(buffer) ?? [])
+        }
+
+        #expect(output.count > 15_500)
+        #expect(largestBackwardJump(output) < 0.001)
+    }
+
     @Test("An empty buffer produces no samples")
     func emptyBufferReturnsNil() {
         let converter = CaptureBufferConverter(targetFormat: asrFormat)
