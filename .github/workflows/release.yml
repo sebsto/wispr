@@ -1,0 +1,146 @@
+name: Release
+
+# Builds, signs, notarizes and publishes a release by running the same
+# `make release` target a maintainer runs locally.
+#
+# Secrets are not stored in GitHub. The job asks AWS for a short-lived role through
+# OIDC, then reads them from SSM Parameter Store under /wispr/release/ and writes
+# them to secrets/asc-api-key.json, the file the Makefile already reads.
+#
+# Start it from the Actions tab, or: gh workflow run release.yml -f version=1.2.3
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 1.2.3"
+        required: true
+        type: string
+
+# Only one release at a time, and never cancel one halfway through notarization.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: xcode-27
+    # The `release` environment holds the approval rule and limits the job to main.
+    # The AWS role trusts only this environment.
+    environment: release
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      AWS_REGION: eu-central-1
+      SSM_PATH: /wispr/release/
+      KEYCHAIN_PATH: ${{ runner.temp }}/release.keychain-db
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$' \
+            || { echo "Invalid version: $VERSION"; exit 1; }
+
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0   # the build number is the commit count
+
+      - name: Configure git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Get AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: wispr-release
+
+      - name: Read secrets from SSM
+        run: |
+          set -euo pipefail
+          mkdir -p secrets
+          aws ssm get-parameters-by-path --path "$SSM_PATH" --with-decryption \
+            --query 'Parameters[].{k:Name,v:Value}' --output json \
+            | jq 'map({(.k | split("/") | last): .v}) | add' > "$RUNNER_TEMP/params.json"
+
+          # Hide every value in the logs.
+          jq -r '.[]' "$RUNNER_TEMP/params.json" | while IFS= read -r v; do
+            echo "::add-mask::$v"
+          done
+
+          # Same file layout the Makefile reads on a maintainer's laptop.
+          jq '{apple_api_key_id, apple_api_issuer_id, apple_api_key, installer_identity}' \
+            "$RUNNER_TEMP/params.json" > secrets/asc-api-key.json
+
+          # Check that every value is present and is not a leftover placeholder.
+          for k in apple_api_key_id apple_api_issuer_id apple_api_key installer_identity \
+                   app_p12 installer_p12 homebrew_tap_token; do
+            v="$(jq -r --arg k "$k" '.[$k] // empty' "$RUNNER_TEMP/params.json")"
+            if [ -z "$v" ] || [ "$v" = "..." ]; then
+              echo "Missing or empty secret: $k"; exit 1
+            fi
+          done
+
+      - name: Set up signing keychain
+        run: |
+          set -euo pipefail
+          KC_PASSWORD="$(uuidgen)"
+          echo "::add-mask::$KC_PASSWORD"
+
+          security create-keychain -p "$KC_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN_PATH"
+
+          # The two .p12 files have an empty password.
+          for k in app_p12:codesign installer_p12:productsign; do
+            name="${k%%:*}"; tool="${k##*:}"
+            jq -r --arg k "$name" '.[$k]' "$RUNNER_TEMP/params.json" | base64 -d > "$RUNNER_TEMP/$name.p12"
+            security import "$RUNNER_TEMP/$name.p12" -k "$KEYCHAIN_PATH" -P "" \
+              -T "/usr/bin/$tool" -T /usr/bin/security
+            rm -f "$RUNNER_TEMP/$name.p12"
+          done
+
+          # Let codesign and productsign use the keys without a prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$KC_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          # Search this keychain first and make it the default.
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          echo "Identities in the release keychain:"
+          security find-identity -v "$KEYCHAIN_PATH"
+          security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Application" \
+            || { echo "No Developer ID Application identity imported"; exit 1; }
+          security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Installer" \
+            || { echo "No Developer ID Installer identity imported"; exit 1; }
+
+      - name: Clone the Homebrew tap
+        run: |
+          set -euo pipefail
+          TOKEN="$(jq -r .homebrew_tap_token "$RUNNER_TEMP/params.json")"
+          # The Makefile expects the tap next to the wispr checkout.
+          git clone "https://x-access-token:${TOKEN}@github.com/sebsto/homebrew-macos.git" ../homebrew-macos
+
+      - name: Install build tools
+        run: command -v xcbeautify >/dev/null || brew install xcbeautify
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: make release VERSION="$VERSION"
+
+      - name: Clean up
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -rf secrets "$RUNNER_TEMP/params.json" ../homebrew-macos
