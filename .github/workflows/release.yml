@@ -138,8 +138,11 @@ jobs:
 
           echo "Identities in the release keychain:"
           security find-identity "$KEYCHAIN_PATH"
-          security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Application" \
-            || { echo "No Developer ID Application identity imported"; exit 1; }
+          # `make archive` signs with the project's Apple Development identity. The
+          # Developer ID export uses Xcode's cloud signing through the API key, so no
+          # Developer ID Application certificate is needed in the keychain.
+          security find-identity -v "$KEYCHAIN_PATH" | grep -q "Apple Development" \
+            || { echo "No Apple Development identity imported"; exit 1; }
           security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Installer" \
             || { echo "No Developer ID Installer identity imported"; exit 1; }
 
