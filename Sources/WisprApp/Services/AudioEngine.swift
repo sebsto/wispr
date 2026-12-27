@@ -665,7 +665,6 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var sampleRateRatio: Double = 0
     private var hasLoggedFirstBuffer = false
-    private var monoBuffer: AVAudioPCMBuffer?
     /// When capture was requested, to log the latency of the first buffer.
     private let requestedAt: Date?
 
@@ -731,20 +730,20 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
         return Array(UnsafeBufferPointer(start: channelData, count: Int(outputBuffer.frameLength)))
     }
 
-    /// Mixes the channels that carry signal into a reused mono buffer. AVAudioConverter's `downmix`
+    /// Mixes the channels that carry signal into a new mono buffer. AVAudioConverter's `downmix`
     /// outputs silence for discrete (more than 2 channel) layouts, so mix here instead.
+    /// Every call allocates its own buffer: the converter can keep reading unused frames of its
+    /// input after `convert` returns, so reusing one buffer would let it read overwritten audio.
     private func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let channelCount = Int(buffer.format.channelCount)
         guard channelCount > 1 else { return buffer }
         guard let input = buffer.floatChannelData, !buffer.format.isInterleaved else { return nil }
 
         let frames = buffer.frameLength
-        if monoBuffer == nil || monoBuffer!.frameCapacity < frames || monoBuffer!.format.sampleRate != buffer.format.sampleRate {
-            guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
-                                             channels: 1, interleaved: false) else { return nil }
-            monoBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(frames, 4096))
-        }
-        guard let mono = monoBuffer, let output = mono.floatChannelData?[0] else { return nil }
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                         channels: 1, interleaved: false),
+              let mono = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let output = mono.floatChannelData?[0] else { return nil }
 
         // Divide by the channels that carry signal, not all of them: with the voice on
         // one channel of 8, averaging all 8 would make it about 18 dB quieter.
