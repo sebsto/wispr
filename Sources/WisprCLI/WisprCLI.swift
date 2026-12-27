@@ -190,11 +190,10 @@ struct WisprCLI: AsyncParsableCommand {
 
     /// `--download` lists the downloadable models; `--download <model>` fetches one.
     private func runDownload() async throws {
-        for (name, isSet) in [
-            ("--model", model != nil), ("--language", language != nil),
-            ("--output", output != nil), ("--list-models", listModels),
-        ] where isSet {
-            throw CLIError.downloadOptionConflict(name)
+        if let option = ModelDownload.conflictingOption(
+            model: model, language: language, output: output, listModels: listModels
+        ) {
+            throw CLIError.downloadOptionConflict(option)
         }
 
         let engine = CompositeTranscriptionEngine(
@@ -208,6 +207,14 @@ struct WisprCLI: AsyncParsableCommand {
         }
 
         let target = try ModelDownload.resolve(name, among: catalog)
+
+        // An existing model directory the CLI may not read (Wispr.app's
+        // container without Full Disk Access) would make every model look
+        // missing. Fail with the Full Disk Access guidance instead.
+        if FileManager.default.fileExists(atPath: ModelPaths.models.path) {
+            _ = try readDirectory(ModelPaths.models, describedAs: "Wispr's model directory")
+        }
+
         if ModelDownload.isDownloaded(await engine.modelStatus(target.id)) {
             if !quiet { printStderr("\(target.id) is already downloaded.") }
             return
@@ -238,8 +245,9 @@ struct WisprCLI: AsyncParsableCommand {
         // Until then the model is stored outside it, where the app does not look.
         if !quiet, !ModelPaths.base.path.contains("/Library/Containers/") {
             progressOutput.write(
-                "Note: Wispr.app has not been launched yet, so it cannot see this model. "
-                    + "Models are stored in \(ModelPaths.base.path). Launch Wispr.app once, then run this command again.\n"
+                "Note: Wispr.app has not been launched yet, so it will not see this model. "
+                    + "It is stored in \(ModelPaths.base.path). If you launch Wispr.app later, "
+                    + "download the model again and delete that folder.\n"
             )
         }
     }

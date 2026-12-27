@@ -33,6 +33,17 @@ nonisolated enum ModelDownload {
         throw CLIError.unknownDownloadModel(name, available: models.map(\.id))
     }
 
+    /// The first option that cannot be combined with `--download`, if any.
+    static func conflictingOption(
+        model: String?, language: String?, output: String?, listModels: Bool
+    ) -> String? {
+        if model != nil { return "--model" }
+        if language != nil { return "--language" }
+        if output != nil { return "--output" }
+        if listModels { return "--list-models" }
+        return nil
+    }
+
     /// Whether the model's files are already on disk.
     static func isDownloaded(_ status: ModelStatus) -> Bool {
         switch status {
@@ -77,14 +88,25 @@ nonisolated struct ModelDownloader: Sendable {
     /// Downloads `model` through `engine`, throwing the engine's error on failure.
     /// Cancelling the calling task stops the download.
     func download(_ model: ModelInfo, using engine: any TranscriptionEngine) async throws {
-        var lastPlainPercent = -1
+        try await render(await engine.downloadModel(model), modelID: model.id)
+    }
+
+    /// Writes the progress of one download stream to `output`.
+    ///
+    /// `.plainLines` prints a line per 10% step and per phase change, so a
+    /// log stays short. `.interactive` redraws one line and erases it when the
+    /// stream ends, whether it finished or failed.
+    func render(
+        _ stream: AsyncThrowingStream<DownloadProgress, Error>,
+        modelID: String
+    ) async throws {
+        var lastPlainStep = -1
         var lastPhase: DownloadProgress.Phase?
         var lineIsDirty = false
 
-        let stream = await engine.downloadModel(model)
         do {
             for try await update in stream {
-                let text = ModelDownload.progressText(for: update, modelID: model.id)
+                let text = ModelDownload.progressText(for: update, modelID: modelID)
                 switch style {
                 case .silent:
                     break
@@ -92,12 +114,10 @@ nonisolated struct ModelDownloader: Sendable {
                     output.write("\r\(Ansi.clearToEndOfLine)\(text)")
                     lineIsDirty = true
                 case .plainLines:
-                    // One line per 10% step, and one per phase change.
                     let step = Int(update.fractionCompleted * 10)
-                    let phaseChanged = lastPhase.map { "\($0)" != "\(update.phase)" } ?? true
-                    if phaseChanged || step != lastPlainPercent {
+                    if lastPhase != update.phase || step != lastPlainStep {
                         output.write(text + "\n")
-                        lastPlainPercent = step
+                        lastPlainStep = step
                     }
                 }
                 lastPhase = update.phase
@@ -109,6 +129,6 @@ nonisolated struct ModelDownloader: Sendable {
         if lineIsDirty { output.write("\r\(Ansi.clearToEndOfLine)") }
         // A cancelled consumer ends the stream without an error.
         try Task.checkCancellation()
-        if !quiet { output.write("Downloaded \(model.id)\n") }
+        if !quiet { output.write("Downloaded \(modelID)\n") }
     }
 }

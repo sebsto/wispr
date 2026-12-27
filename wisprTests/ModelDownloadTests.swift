@@ -5,6 +5,7 @@
 //  Tests for the `wispr-cli --download` catalog, name lookup and progress text.
 //
 
+import Darwin
 import Foundation
 import Testing
 @testable import WisprCLI
@@ -65,4 +66,114 @@ struct ModelDownloadTests {
         #expect(ModelDownload.progressText(for: update, modelID: "large-v3")
             == "Downloading large-v3: 40% (1.2 GB of 3.0 GB)")
     }
+
+    @Test("Sizes under 1 GB are shown in MB")
+    func formatBytesMB() {
+        #expect(ModelDownload.formatBytes(79_000_000) == "79 MB")
+        #expect(ModelDownload.formatBytes(1_500_000_000) == "1.5 GB")
+    }
+
+    @Test("Options that make no sense with --download are refused")
+    func conflictingOptions() {
+        #expect(ModelDownload.conflictingOption(model: nil, language: nil, output: nil, listModels: false) == nil)
+        #expect(ModelDownload.conflictingOption(model: "tiny", language: nil, output: nil, listModels: false) == "--model")
+        #expect(ModelDownload.conflictingOption(model: nil, language: "en", output: nil, listModels: false) == "--language")
+        #expect(ModelDownload.conflictingOption(model: nil, language: nil, output: "x.txt", listModels: false) == "--output")
+        #expect(ModelDownload.conflictingOption(model: nil, language: nil, output: nil, listModels: true) == "--list-models")
+    }
+
+    // MARK: - Rendering
+
+    private static func update(
+        _ phase: DownloadProgress.Phase, _ fraction: Double
+    ) -> DownloadProgress {
+        DownloadProgress(
+            phase: phase, fractionCompleted: fraction,
+            bytesDownloaded: Int64(fraction * 100_000_000), totalBytes: 100_000_000
+        )
+    }
+
+    private static func stream(
+        _ updates: [DownloadProgress], failing error: Error? = nil
+    ) -> AsyncThrowingStream<DownloadProgress, Error> {
+        AsyncThrowingStream { continuation in
+            for update in updates { continuation.yield(update) }
+            continuation.finish(throwing: error)
+        }
+    }
+
+    /// Runs `render` with its output going to a pipe and returns what it wrote.
+    private static func capture(
+        style: ProgressStyle,
+        quiet: Bool = false,
+        _ stream: AsyncThrowingStream<DownloadProgress, Error>
+    ) async -> (output: String, error: Error?) {
+        var fds: [Int32] = [0, 0]
+        precondition(pipe(&fds) == 0)
+        let downloader = ModelDownloader(style: style, output: ProgressOutput(fd: fds[1]), quiet: quiet)
+        var thrown: Error?
+        do {
+            try await downloader.render(stream, modelID: "tiny")
+        } catch {
+            thrown = error
+        }
+        close(fds[1])
+        let data = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true).readDataToEndOfFile()
+        return (String(decoding: data, as: UTF8.self), thrown)
+    }
+
+    private struct Boom: Error {}
+
+    @Test("Plain lines are printed once per 10% step and once per phase")
+    func plainLinesThrottle() async {
+        let updates = [0.0, 0.02, 0.05, 0.1, 0.15, 0.5, 1.0].map { Self.update(.downloading, $0) }
+            + [Self.update(.loadingModel, 1.0), Self.update(.warmingUp, 1.0)]
+        let (output, error) = await Self.capture(style: .plainLines, Self.stream(updates))
+        #expect(error == nil)
+        let lines = output.split(separator: "\n").map(String.init)
+        #expect(lines == [
+            "Downloading tiny: 0% (0 MB of 100 MB)",
+            "Downloading tiny: 10% (10 MB of 100 MB)",
+            "Downloading tiny: 50% (50 MB of 100 MB)",
+            "Downloading tiny: 100% (100 MB of 100 MB)",
+            "Loading tiny",
+            "Preparing tiny for first use",
+            "Downloaded tiny",
+        ])
+    }
+
+    @Test("The interactive line is erased when the download finishes")
+    func interactiveClearsOnSuccess() async {
+        let (output, _) = await Self.capture(style: .interactive, quiet: true,
+                                             Self.stream([Self.update(.downloading, 0.5)]))
+        #expect(output.hasSuffix("\r\(Ansi.clearToEndOfLine)"))
+        #expect(!output.contains("Downloaded"))
+    }
+
+    @Test("The interactive line is erased and the error rethrown when the download fails")
+    func interactiveClearsOnError() async {
+        let (output, error) = await Self.capture(style: .interactive,
+                                                 Self.stream([Self.update(.downloading, 0.5)], failing: Boom()))
+        #expect(error is Boom)
+        #expect(output.hasSuffix("\r\(Ansi.clearToEndOfLine)"))
+        #expect(!output.contains("Downloaded"))
+    }
+
+    @Test("Silent style writes nothing but the final line")
+    func silentStyle() async {
+        let (output, _) = await Self.capture(style: .silent, Self.stream([Self.update(.downloading, 0.5)]))
+        #expect(output == "Downloaded tiny\n")
+    }
+
+    @Test("A cancelled download does not report success")
+    func cancellation() async {
+        let task = Task { () -> (output: String, error: Error?) in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await Self.capture(style: .plainLines, Self.stream([]))
+        }
+        let (output, error) = await task.value
+        #expect(error is CancellationError)
+        #expect(!output.contains("Downloaded"))
+    }
 }
+
