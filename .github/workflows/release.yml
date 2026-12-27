@@ -86,7 +86,7 @@ jobs:
 
           # Check that every value is present and is not a leftover placeholder.
           for k in apple_api_key_id apple_api_issuer_id apple_api_key installer_identity \
-                   app_p12 installer_p12 homebrew_tap_token; do
+                   app_p12 app_p12_password installer_p12 installer_p12_password homebrew_tap_token; do
             v="$(jq -r --arg k "$k" '.[$k] // empty' "$RUNNER_TEMP/params.json")"
             if [ -z "$v" ] || [ "$v" = "..." ]; then
               echo "Missing or empty secret: $k"; exit 1
@@ -104,11 +104,12 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN_PATH"
 
-          # The two .p12 files have an empty password.
+          # Each .p12 has its own password. macOS cannot verify a .p12 with an empty one.
           for k in app_p12:codesign installer_p12:productsign; do
             name="${k%%:*}"; tool="${k##*:}"
             jq -r --arg k "$name" '.[$k]' "$RUNNER_TEMP/params.json" | base64 -d > "$RUNNER_TEMP/$name.p12"
-            security import "$RUNNER_TEMP/$name.p12" -k "$KEYCHAIN_PATH" -P "" \
+            p12_password="$(jq -r --arg k "${name}_password" '.[$k]' "$RUNNER_TEMP/params.json")"
+            security import "$RUNNER_TEMP/$name.p12" -k "$KEYCHAIN_PATH" -P "$p12_password" \
               -T "/usr/bin/$tool" -T /usr/bin/security
             rm -f "$RUNNER_TEMP/$name.p12"
           done
