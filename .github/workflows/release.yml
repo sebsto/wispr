@@ -92,6 +92,7 @@ jobs:
       - name: Set up signing keychain
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP"/app_p12.p12 "$RUNNER_TEMP"/installer_p12.p12' EXIT
           KC_PASSWORD="$(uuidgen)"
           echo "::add-mask::$KC_PASSWORD"
 
@@ -112,8 +113,14 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$KC_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
 
+          # Remember the runner's own keychain setup so the last step can put it back.
+          security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//' > "$RUNNER_TEMP/keychains.orig"
+          security default-keychain -d user | sed -e 's/^ *"//' -e 's/"$//' > "$RUNNER_TEMP/keychain.default.orig"
+
           # Search this keychain first and make it the default.
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          keychains=("$KEYCHAIN_PATH")
+          while IFS= read -r k; do keychains+=("$k"); done < "$RUNNER_TEMP/keychains.orig"
+          security list-keychains -d user -s "${keychains[@]}"
           security default-keychain -d user -s "$KEYCHAIN_PATH"
 
           echo "Identities in the release keychain:"
@@ -155,5 +162,16 @@ jobs:
       - name: Clean up
         if: always()
         run: |
+          # Put the runner's keychain list and default back, then remove ours.
+          if [ -f "$RUNNER_TEMP/keychains.orig" ]; then
+            orig=()
+            while IFS= read -r k; do orig+=("$k"); done < "$RUNNER_TEMP/keychains.orig"
+            security list-keychains -d user -s "${orig[@]}" || true
+          fi
+          if [ -s "$RUNNER_TEMP/keychain.default.orig" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/keychain.default.orig")" || true
+          fi
           security delete-keychain "$KEYCHAIN_PATH" || true
-          rm -rf secrets "$RUNNER_TEMP/params.json" ../homebrew-macos
+          rm -rf secrets ../homebrew-macos
+          rm -f "$RUNNER_TEMP"/params.json "$RUNNER_TEMP"/*.p12 \
+                "$RUNNER_TEMP"/keychains.orig "$RUNNER_TEMP"/keychain.default.orig
