@@ -26,6 +26,8 @@ enum CLIError: Error, CustomStringConvertible, Sendable {
     case noDownloadedModels(searched: String)
     case noActiveModel
     case modelNotFound(String, available: [String])
+    case unknownDownloadModel(String, available: [String])
+    case downloadOptionConflict(String)
     case fileNotFound(String)
 
     // nonisolated because ArgumentParser accesses error descriptions
@@ -40,7 +42,7 @@ enum CLIError: Error, CustomStringConvertible, Sendable {
 
               \(path)
 
-            Launch Wispr.app and download at least one model before using the CLI.
+            Run wispr-cli --download to see the available models, or launch Wispr.app and download one.
             """
         case .noDownloadedModels(let searched):
             """
@@ -48,12 +50,16 @@ enum CLIError: Error, CustomStringConvertible, Sendable {
 
               \(searched)
 
-            Open Wispr.app and download at least one model, then run --list-models to verify.
+            Run wispr-cli --download to see the available models and download one, or use Wispr.app.
             """
         case .noActiveModel:
             "No active model set. Use --model <name> or select a model in Wispr.app. Run --list-models to see available models."
         case .modelNotFound(let name, let available):
             "Model '\(name)' not found. Available models: \(available.joined(separator: ", "))"
+        case .unknownDownloadModel(let name, let available):
+            "Unknown model '\(name)'. Run wispr-cli --download to list the models. Available: \(available.joined(separator: ", "))"
+        case .downloadOptionConflict(let option):
+            "\(option) cannot be used with --download."
         case .fileNotFound(let path):
             "File not found: \(path)"
         }
@@ -104,11 +110,13 @@ struct WisprCLI: AsyncParsableCommand {
               wispr-cli lecture.m4a --model turbo
               wispr-cli podcast.mp3 --output transcript.txt --verbose
               wispr-cli --list-models
+              wispr-cli --download
+              wispr-cli --download large-v3
             """,
         version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     )
 
-    @Argument(help: "Path to the audio or video file to transcribe.")
+    @Argument(help: "Path to the audio or video file to transcribe. With --download: the model to download.")
     var file: String?
 
     @Option(name: .long, help: "Model name to use for transcription.")
@@ -138,6 +146,15 @@ struct WisprCLI: AsyncParsableCommand {
     @Flag(name: .long, help: "List all downloaded models and exit.")
     var listModels = false
 
+    @Flag(
+        name: .long,
+        help: """
+            List the models that can be downloaded, or download one: --download <model>. \
+            Downloaded models are shared with Wispr.app.
+            """
+    )
+    var download = false
+
     mutating func run() async throws {
         // MLX finds its Metal library through the app bundle; see EnclosingAppBundle.
         EnclosingAppBundle.register()
@@ -149,7 +166,9 @@ struct WisprCLI: AsyncParsableCommand {
             printStderr("Models root: \(ModelPaths.base.path)")
         }
 
-        if listModels {
+        if download {
+            try await runDownload()
+        } else if listModels {
             try doListModels()
         } else {
             guard let file else {
@@ -164,6 +183,72 @@ struct WisprCLI: AsyncParsableCommand {
                 progress: resolvedProgressPreference(),
                 quiet: quiet
             ))
+        }
+    }
+
+    // MARK: - Model Download
+
+    /// `--download` lists the downloadable models; `--download <model>` fetches one.
+    private func runDownload() async throws {
+        if let option = ModelDownload.conflictingOption(
+            model: model, language: language, output: output, listModels: listModels
+        ) {
+            throw CLIError.downloadOptionConflict(option)
+        }
+
+        let engine = CompositeTranscriptionEngine(
+            engines: [WhisperService(), ParakeetService(), Qwen3ASRService()]
+        )
+        let catalog = await engine.availableModels()
+
+        guard let name = file else {
+            for entry in catalog { print(ModelDownload.listLine(for: entry)) }
+            return
+        }
+
+        let target = try ModelDownload.resolve(name, among: catalog)
+
+        // An existing model directory the CLI may not read (Wispr.app's
+        // container without Full Disk Access) would make every model look
+        // missing. Fail with the Full Disk Access guidance instead.
+        if FileManager.default.fileExists(atPath: ModelPaths.models.path) {
+            _ = try readDirectory(ModelPaths.models, describedAs: "Wispr's model directory")
+        }
+
+        if ModelDownload.isDownloaded(await engine.modelStatus(target.id)) {
+            if !quiet { printStderr("\(target.id) is already downloaded.") }
+            return
+        }
+
+        // Same stderr handling as transcription: SDK logs are hidden unless
+        // --verbose, and --quiet silences everything.
+        let suppressingSDKLogs = Self.shouldSuppressSDKLogs(verbose: verbose, quiet: quiet)
+        let savedFd = suppressingSDKLogs ? suppressStderr() : Int32(-1)
+        defer { if suppressingSDKLogs { restoreStderr(savedFd) } }
+        let progressOutput = suppressingSDKLogs
+            ? ProgressOutput(fd: savedFd)
+            : ProgressOutput.standardError
+        let style = Self.progressStyle(
+            preference: resolvedProgressPreference(),
+            quiet: quiet,
+            verbose: verbose,
+            output: progressOutput
+        )
+        if style == .interactive {
+            CursorRestorer.install(output: progressOutput)
+        }
+
+        try await ModelDownloader(style: style, output: progressOutput, quiet: quiet)
+            .download(target, using: engine)
+
+        // macOS creates Wispr.app's container when the app first launches.
+        // Until then the model is stored outside it, where the app does not look.
+        if !quiet, !ModelPaths.base.path.contains("/Library/Containers/") {
+            progressOutput.write(
+                "Note: Wispr.app has not been launched yet, so it will not see this model. "
+                    + "It is stored in \(ModelPaths.base.path). If you launch Wispr.app later, "
+                    + "download the model again and delete that folder.\n"
+            )
         }
     }
 
