@@ -25,12 +25,15 @@ protocol AudioCapturing: Actor {
 
 /// Each tap owns its buffer. Synchronous appends cannot be overtaken by an
 /// actor task stopping capture, or leak into the next recording session.
-nonisolated final class CaptureAudioBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var samples: [Float] = []
-    private var finished = false
+nonisolated final class CaptureAudioBuffer: Sendable {
+    private struct State {
+        var samples: [Float] = []
+        var finished = false
+        var chunks: AsyncStream<[Float]>.Continuation?
+    }
+
+    private let state = Mutex(State())
     private let levels: AsyncStream<Float>.Continuation
-    private var chunks: AsyncStream<[Float]>.Continuation?
 
     init(levels: AsyncStream<Float>.Continuation) {
         self.levels = levels
@@ -38,38 +41,38 @@ nonisolated final class CaptureAudioBuffer: @unchecked Sendable {
 
     func append(_ data: [Float]) {
         guard !data.isEmpty else { return }
-        lock.withLock {
-            guard !finished else { return }
-            samples.append(contentsOf: data)
+        state.withLock { state in
+            guard !state.finished else { return }
+            state.samples.append(contentsOf: data)
             let rms = sqrt(data.reduce(0) { $0 + $1 * $1 } / Float(data.count))
             levels.yield(min(max(rms * 5, 0), 1))
-            chunks?.yield(data)
+            state.chunks?.yield(data)
         }
     }
 
     func stream() -> AsyncStream<[Float]> {
-        lock.withLock {
-            let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
-            if finished {
+        let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
+        state.withLock { state in
+            if state.finished {
                 continuation.finish()
             } else {
                 // Replay audio captured before this subscriber attached.
-                if !samples.isEmpty { continuation.yield(samples) }
-                chunks?.finish()
-                chunks = continuation
+                if !state.samples.isEmpty { continuation.yield(state.samples) }
+                state.chunks?.finish()
+                state.chunks = continuation
             }
-            return stream
         }
+        return stream
     }
 
     func finish() -> [Float] {
-        lock.withLock {
-            finished = true
+        state.withLock { state in
+            state.finished = true
             levels.finish()
-            chunks?.finish()
-            chunks = nil
-            let captured = samples
-            samples.removeAll()
+            state.chunks?.finish()
+            state.chunks = nil
+            let captured = state.samples
+            state.samples.removeAll()
             return captured
         }
     }
@@ -659,12 +662,16 @@ actor ConfigurationChangeRecovery {
 
 /// Converts hardware buffers to 16kHz mono Float32 for the ASR engines.
 /// The converter is created lazily from the first buffer's actual format.
-/// Each instance is fed from a single audio thread.
-nonisolated final class CaptureBufferConverter: @unchecked Sendable {
+/// Each instance is fed from a single audio thread, so its lock is never contended.
+nonisolated final class CaptureBufferConverter: Sendable {
+    private struct State {
+        var converter: AVAudioConverter?
+        var sampleRateRatio: Double = 0
+        var hasLoggedFirstBuffer = false
+    }
+
     private let targetFormat: AVAudioFormat
-    private var converter: AVAudioConverter?
-    private var sampleRateRatio: Double = 0
-    private var hasLoggedFirstBuffer = false
+    private let state = Mutex(State())
     /// When capture was requested, to log the latency of the first buffer.
     private let requestedAt: Date?
 
@@ -675,21 +682,27 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
 
     /// Returns the converted samples, or `nil` if the buffer could not be converted.
     func convert(_ hardwareBuffer: AVAudioPCMBuffer) -> [Float]? {
-        guard hardwareBuffer.frameLength > 0, let buffer = mixedToMono(hardwareBuffer) else { return nil }
+        guard hardwareBuffer.frameLength > 0, let buffer = Self.mixedToMono(hardwareBuffer) else { return nil }
+        return state.withLock { state in
+            convert(buffer, from: hardwareBuffer, state: &state)
+        }
+    }
 
-        if converter == nil {
+    private func convert(_ buffer: AVAudioPCMBuffer, from hardwareBuffer: AVAudioPCMBuffer,
+                         state: inout State) -> [Float]? {
+        if state.converter == nil {
             let bufferFormat = buffer.format
             guard bufferFormat.sampleRate > 0, bufferFormat.channelCount > 0,
                   let newConverter = AVAudioConverter(from: bufferFormat, to: targetFormat) else { return nil }
-            converter = newConverter
-            sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
+            state.converter = newConverter
+            state.sampleRateRatio = targetFormat.sampleRate / bufferFormat.sampleRate
             Log.audioEngine.debug("Capture started — hwFormat: \(hardwareBuffer.format.sampleRate)Hz \(hardwareBuffer.format.channelCount)ch, converter created")
         }
-        guard let converter else { return nil }
+        guard let converter = state.converter else { return nil }
 
         // Round up, plus one frame of headroom: 512 frames at 48kHz give 170.67 samples
         // at 16kHz, and truncating leaves the fraction in the converter.
-        let outputFrameCount = AVAudioFrameCount((Double(buffer.frameLength) * sampleRateRatio).rounded(.up)) + 1
+        let outputFrameCount = AVAudioFrameCount((Double(buffer.frameLength) * state.sampleRateRatio).rounded(.up)) + 1
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outputFrameCount) else { return nil }
 
         // Hand each buffer to the converter once. It may ask for more input than a small
@@ -718,8 +731,8 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
               let channelData = outputBuffer.floatChannelData?[0],
               outputBuffer.frameLength > 0 else { return nil }
 
-        if !hasLoggedFirstBuffer {
-            hasLoggedFirstBuffer = true
+        if !state.hasLoggedFirstBuffer {
+            state.hasLoggedFirstBuffer = true
             if let requestedAt {
                 let latencyMs = Date().timeIntervalSince(requestedAt) * 1000
                 Log.audioEngine.info("First microphone buffer after \(latencyMs, privacy: .public) ms; input frames: \(buffer.frameLength), output frames: \(outputBuffer.frameLength)")
@@ -734,7 +747,7 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
     /// outputs silence for discrete (more than 2 channel) layouts, so mix here instead.
     /// Every call allocates its own buffer: the converter can keep reading unused frames of its
     /// input after `convert` returns, so reusing one buffer would let it read overwritten audio.
-    private func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    private static func mixedToMono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let channelCount = Int(buffer.format.channelCount)
         guard channelCount > 1 else { return buffer }
         guard let input = buffer.floatChannelData, !buffer.format.isInterleaved else { return nil }
@@ -772,6 +785,13 @@ nonisolated final class CaptureBufferConverter: @unchecked Sendable {
 /// so the system default devices are never opened or switched to HFP.
 ///
 /// `handler` runs on the HAL IO thread. Don't keep the buffer: it is reused.
+///
+/// This type stays `@unchecked Sendable`: `AudioUnit` is a C pointer and `AVAudioPCMBuffer`
+/// is a class, and neither is `Sendable`. Both are set once in `init`. After that, only the
+/// render callback on the HAL IO thread uses `renderBuffer`, and the unit is safe to call
+/// from any thread. `start()` and `stop()` are serialized by `lifecycle`. The render path
+/// takes no lock: it runs on a real-time thread, and `AudioOutputUnitStop` waits for an
+/// in-flight callback, so a lock shared with `stop()` could deadlock it.
 nonisolated final class InputDeviceCapture: @unchecked Sendable {
     typealias BufferHandler = @Sendable (AVAudioPCMBuffer) -> Void
 
@@ -780,8 +800,12 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
     private let unit: AudioUnit
     private let renderBuffer: AVAudioPCMBuffer
     private let handler: BufferHandler
-    private var isStarted = false
-    private var isDisposed = false
+    private struct Lifecycle {
+        var isStarted = false
+        var isDisposed = false
+    }
+
+    private let lifecycle = Mutex(Lifecycle())
 
     init(deviceID: AudioDeviceID, handler: @escaping BufferHandler) throws {
         var description = AudioComponentDescription(
@@ -872,9 +896,11 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
     }
 
     func start() throws {
-        guard !isStarted, !isDisposed else { return }
-        try Self.check(AudioOutputUnitStart(unit), "Starting HAL input unit")
-        isStarted = true
+        try lifecycle.withLock { state in
+            guard !state.isStarted, !state.isDisposed else { return }
+            try Self.check(AudioOutputUnitStart(unit), "Starting HAL input unit")
+            state.isStarted = true
+        }
     }
 
     /// Stops capture and releases the unit. `AudioOutputUnitStop` waits for an in-flight
@@ -884,14 +910,16 @@ nonisolated final class InputDeviceCapture: @unchecked Sendable {
     }
 
     private func dispose() {
-        guard !isDisposed else { return }
-        isDisposed = true
-        if isStarted {
-            AudioOutputUnitStop(unit)
-            isStarted = false
+        lifecycle.withLock { state in
+            guard !state.isDisposed else { return }
+            state.isDisposed = true
+            if state.isStarted {
+                AudioOutputUnitStop(unit)
+                state.isStarted = false
+            }
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
         }
-        AudioUnitUninitialize(unit)
-        AudioComponentInstanceDispose(unit)
     }
 
     private func render(flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
