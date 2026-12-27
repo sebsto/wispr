@@ -114,6 +114,14 @@ jobs:
             rm -f "$RUNNER_TEMP/$name.p12"
           done
 
+          # The .p12 files hold only the leaf certificate. Add Apple's public
+          # intermediate CAs so the identities have a full chain and count as valid.
+          for ca in DeveloperIDG2CA AppleWWDRCAG3; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
+            security import "$RUNNER_TEMP/$ca.cer" -k "$KEYCHAIN_PATH"
+            rm -f "$RUNNER_TEMP/$ca.cer"
+          done
+
           # Let codesign and productsign use the keys without a prompt.
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$KC_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
@@ -129,7 +137,7 @@ jobs:
           security default-keychain -d user -s "$KEYCHAIN_PATH"
 
           echo "Identities in the release keychain:"
-          security find-identity -v "$KEYCHAIN_PATH"
+          security find-identity "$KEYCHAIN_PATH"
           security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Application" \
             || { echo "No Developer ID Application identity imported"; exit 1; }
           security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Installer" \
