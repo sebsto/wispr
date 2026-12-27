@@ -46,7 +46,7 @@ jobs:
           printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$' \
             || { echo "Invalid version: $VERSION"; exit 1; }
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: main
           fetch-depth: 0   # the build number is the commit count
@@ -57,7 +57,7 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Get AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -126,9 +126,22 @@ jobs:
       - name: Clone the Homebrew tap
         run: |
           set -euo pipefail
+          # The token never goes into a URL, a file or a command line. Git asks a
+          # helper for it, and the helper reads it from the environment. The helper
+          # answers for the tap repository only.
           TOKEN="$(jq -r .homebrew_tap_token "$RUNNER_TEMP/params.json")"
+          echo "HOMEBREW_TAP_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          git config --global credential.useHttpPath true
+          git config --global credential.https://github.com/sebsto/homebrew-macos.git.helper \
+            '!f() { echo username=x-access-token; echo "password=${HOMEBREW_TAP_TOKEN}"; }; f'
           # The Makefile expects the tap next to the wispr checkout.
-          git clone "https://x-access-token:${TOKEN}@github.com/sebsto/homebrew-macos.git" ../homebrew-macos
+          HOMEBREW_TAP_TOKEN="$TOKEN" git clone https://github.com/sebsto/homebrew-macos.git ../homebrew-macos
+
+      - name: Remove the decrypted secrets file
+        # Every secret the build still needs is now in the keychain, in
+        # secrets/asc-api-key.json or in HOMEBREW_TAP_TOKEN. Delete the rest before
+        # build scripts and dependencies run.
+        run: rm -f "$RUNNER_TEMP/params.json"
 
       - name: Install build tools
         run: command -v xcbeautify >/dev/null || brew install xcbeautify
