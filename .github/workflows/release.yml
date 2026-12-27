@@ -37,8 +37,12 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       AWS_REGION: eu-central-1
       SSM_PATH: /wispr/release/
-      KEYCHAIN_PATH: ${{ runner.temp }}/release.keychain-db
     steps:
+      - name: Set the keychain path
+        # The `runner` context is not available in job-level `env`, so the path is
+        # built here from the RUNNER_TEMP environment variable.
+        run: echo "KEYCHAIN_PATH=$RUNNER_TEMP/release.keychain-db" >> "$GITHUB_ENV"
+
       - name: Check the version
         env:
           VERSION: ${{ inputs.version }}
