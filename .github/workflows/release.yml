@@ -86,7 +86,8 @@ jobs:
 
           # Check that every value is present and is not a leftover placeholder.
           for k in apple_api_key_id apple_api_issuer_id apple_api_key installer_identity \
-                   app_p12 app_p12_password installer_p12 installer_p12_password homebrew_tap_token; do
+                   app_p12 app_p12_password devid_app_p12 devid_app_p12_password \
+                   installer_p12 installer_p12_password homebrew_tap_token; do
             v="$(jq -r --arg k "$k" '.[$k] // empty' "$RUNNER_TEMP/params.json")"
             if [ -z "$v" ] || [ "$v" = "..." ]; then
               echo "Missing or empty secret: $k"; exit 1
@@ -96,7 +97,7 @@ jobs:
       - name: Set up signing keychain
         run: |
           set -euo pipefail
-          trap 'rm -f "$RUNNER_TEMP"/app_p12.p12 "$RUNNER_TEMP"/installer_p12.p12' EXIT
+          trap 'rm -f "$RUNNER_TEMP"/app_p12.p12 "$RUNNER_TEMP"/devid_app_p12.p12 "$RUNNER_TEMP"/installer_p12.p12' EXIT
           KC_PASSWORD="$(uuidgen)"
           echo "::add-mask::$KC_PASSWORD"
 
@@ -105,7 +106,10 @@ jobs:
           security unlock-keychain -p "$KC_PASSWORD" "$KEYCHAIN_PATH"
 
           # Each .p12 has its own password. macOS cannot verify a .p12 with an empty one.
-          for k in app_p12:codesign installer_p12:productsign; do
+          # app_p12: Apple Development, used by `make archive`.
+          # devid_app_p12: Developer ID Application, used by the Developer ID export.
+          # installer_p12: Developer ID Installer, used by productsign.
+          for k in app_p12:codesign devid_app_p12:codesign installer_p12:productsign; do
             name="${k%%:*}"; tool="${k##*:}"
             jq -r --arg k "$name" '.[$k]' "$RUNNER_TEMP/params.json" | base64 -d > "$RUNNER_TEMP/$name.p12"
             p12_password="$(jq -r --arg k "${name}_password" '.[$k]' "$RUNNER_TEMP/params.json")"
@@ -138,11 +142,10 @@ jobs:
 
           echo "Identities in the release keychain:"
           security find-identity "$KEYCHAIN_PATH"
-          # `make archive` signs with the project's Apple Development identity. The
-          # Developer ID export uses Xcode's cloud signing through the API key, so no
-          # Developer ID Application certificate is needed in the keychain.
-          security find-identity -v "$KEYCHAIN_PATH" | grep -q "Apple Development" \
-            || { echo "No Apple Development identity imported"; exit 1; }
+          for id in "Apple Development" "Developer ID Application"; do
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "$id" \
+              || { echo "No valid $id identity imported"; exit 1; }
+          done
           security find-identity -v "$KEYCHAIN_PATH" | grep -q "Developer ID Installer" \
             || { echo "No Developer ID Installer identity imported"; exit 1; }
 
