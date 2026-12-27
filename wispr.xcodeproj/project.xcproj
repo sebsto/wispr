@@ -197,6 +197,7 @@
       "path": "Sources/WisprCLI",
       "children": [
         { "path": "DurationFormat.swift", "target-membership": [ "WisprCLI/compile-sources" ] },
+        { "path": "ModelDownload.swift", "target-membership": [ "WisprCLI/compile-sources" ] },
         { "path": "TerminalProgressReporter.swift", "target-membership": [ "WisprCLI/compile-sources" ] },
         { "path": "WisprCLI.swift", "target-membership": [ "WisprCLI/compile-sources" ] },
       ],
